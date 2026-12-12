@@ -1,6 +1,9 @@
 import SwiftUI
 import Combine
 import AVFoundation
+import SafariServices
+import WebKit
+import UIKit
 
 @main
 struct ListnApp: App {
@@ -308,7 +311,7 @@ actor MusicBrainzThrottle {
         do {
             try await throttle.reserve(); guard token == request else { return }
             guard let url = serviceURL("https://musicbrainz.org/ws/2/recording/", ["query": luceneText(term), "fmt": "json", "limit": String(pageSize), "offset": String(offset)]) else { return }
-            let payload = try await data(url, userAgent: "ListnIOS/0.4 (https://github.com/lewelbg/listn-ios)")
+            let payload = try await data(url, userAgent: "ListnIOS/0.4.1 (https://github.com/lewelbg/listn-ios)")
             let result = try JSONDecoder().decode(RecordingPage.self, from: payload)
             guard token == request else { return }
             var ids = Set(recordings.map(\.id)); recordings += result.recordings.filter { ids.insert($0.id).inserted }
@@ -318,7 +321,7 @@ actor MusicBrainzThrottle {
     }
     private func loadVideos(_ term: String, _ key: String, _ request: UUID) async {
         guard token == request, moreVideos, !key.isEmpty else { return }
-        var params = ["part": "snippet", "q": term, "type": "video", "videoCategoryId": "10", "maxResults": "25", "regionCode": "FR"]
+        var params = ["part": "snippet", "q": term, "type": "video", "videoCategoryId": "10", "videoEmbeddable": "true", "videoSyndicated": "true", "maxResults": "25", "regionCode": "FR"]
         if let videoToken { params["pageToken"] = videoToken }
         guard let url = serviceURL("https://www.googleapis.com/youtube/v3/search", params) else { return }
         do {
@@ -327,7 +330,7 @@ actor MusicBrainzThrottle {
             guard token == request else { return }
             var ids = Set(videos.map(\.id)); videos += result.items.filter { !$0.id.isEmpty && ids.insert($0.id).inserted }
             videoToken = result.nextPageToken; moreVideos = videoToken != nil
-            messages["YouTube"] = videos.isEmpty ? "Aucune vidéo musicale trouvée." : "\(videos.count) vidéos · lecture dans YouTube."
+            messages["YouTube"] = videos.isEmpty ? "Aucune vidéo musicale trouvée." : "\(videos.count) vidéos · lecteur YouTube intégré si autorisé."
         } catch { if token == request { messages["YouTube"] = "API indisponible : \(error.localizedDescription). Utilise le lien de recherche YouTube." } }
     }
     private func loadJamendo(_ term: String, _ key: String, _ request: UUID) async {
@@ -345,6 +348,64 @@ actor MusicBrainzThrottle {
     }
 }
 
+
+struct ProviderPage: Identifiable {
+    enum Kind { case browser, youtube, soundcloud }
+    let id = UUID()
+    let title: String
+    let url: URL
+    let kind: Kind
+    let fallback: URL?
+}
+
+struct OfficialBrowser: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let controller = SFSafariViewController(url: url)
+        controller.dismissButtonStyle = .close
+        return controller
+    }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
+
+struct OfficialEmbed: UIViewRepresentable {
+    let page: ProviderPage
+    func makeUIView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.isOpaque = false
+        view.backgroundColor = .black
+        var request = URLRequest(url: page.url)
+        if page.kind == .youtube, let appID = Bundle.main.bundleIdentifier {
+            request.setValue("https://" + appID.lowercased(), forHTTPHeaderField: "Referer")
+        }
+        view.load(request)
+        return view
+    }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+    static func dismantleUIView(_ view: WKWebView, coordinator: ()) {
+        view.stopLoading()
+        view.loadHTMLString("", baseURL: nil)
+    }
+}
+
+// Only standard public player links, never extract audio or bypass provider controls.
+func youtubeVideoID(from url: URL) -> String? {
+    guard url.scheme == "https", let host = url.host?.lowercased() else { return nil }
+    let parts = url.pathComponents.filter { $0 != "/" }
+    let id: String?
+    if host == "youtu.be" { id = parts.first }
+    else if ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].contains(host) {
+        if url.path == "/watch" { id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "v" })?.value }
+        else if parts.count == 2 && ["shorts", "embed", "live"].contains(parts[0]) { id = parts[1] }
+        else { id = nil }
+    } else { id = nil }
+    guard let id, id.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil else { return nil }
+    return id
+}
+
 struct ContentView: View {
     @StateObject private var store = MusicStore()
     @State private var tab = 0
@@ -354,6 +415,10 @@ struct ContentView: View {
     @AppStorage("listn.youtube.apiKey") private var youtubeKey = ""
     @AppStorage("listn.jamendo.clientID") private var jamendoID = ""
     @State private var showSources = false
+    @State private var providerPage: ProviderPage?
+    @State private var providerLink = ""
+    @State private var linkError = ""
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     private func submitSearch() {
         let q = term.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -363,6 +428,53 @@ struct ContentView: View {
         Task { await universal.search(q, youtubeKey: yt, jamendoID: jm) }
     }
     private func openExternal(_ url: URL?) { guard let url else { return }; store.pauseForExternal(); openURL(url) }
+    private func openBrowser(_ url: URL?, title: String) {
+        guard let url else { return }
+        store.pauseForExternal()
+        providerPage = ProviderPage(title: title, url: url, kind: .browser, fallback: nil)
+    }
+    private func openYouTube(_ id: String) {
+        guard id.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil,
+              let embed = serviceURL("https://www.youtube.com/embed/" + id, ["playsinline": "1", "autoplay": "0", "controls": "1"]) else { return }
+        store.pauseForExternal()
+        providerPage = ProviderPage(title: "YouTube", url: embed, kind: .youtube, fallback: serviceURL("https://www.youtube.com/watch", ["v": id]))
+    }
+    private func openProviderLink() {
+        linkError = ""
+        guard let url = URL(string: providerLink.trimmingCharacters(in: .whitespacesAndNewlines)), url.scheme == "https", let host = url.host?.lowercased() else {
+            linkError = "Colle un lien HTTPS YouTube ou SoundCloud."; return
+        }
+        if let id = youtubeVideoID(from: url) { openYouTube(id); return }
+        if ["soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"].contains(host), url.pathComponents.count >= 3,
+           let embed = serviceURL("https://w.soundcloud.com/player/", ["url": url.absoluteString, "auto_play": "false", "show_artwork": "true", "visual": "true"]) {
+            store.pauseForExternal()
+            providerPage = ProviderPage(title: "SoundCloud", url: embed, kind: .soundcloud, fallback: url)
+        } else if ["on.soundcloud.com", "soundcloud.app.goo.gl"].contains(host) {
+            openBrowser(url, title: "SoundCloud")
+        } else { linkError = "Utilise un lien de morceau YouTube ou SoundCloud." }
+    }
+    @ViewBuilder private func providerView(_ page: ProviderPage) -> some View {
+        if page.kind == .browser {
+            OfficialBrowser(url: page.url).ignoresSafeArea()
+        } else {
+            NavigationStack {
+                ZStack {
+                    background
+                    VStack(spacing: 18) {
+                        Text("Lecteur officiel · " + page.title).font(.headline)
+                        OfficialEmbed(page: page).frame(minHeight: 220, idealHeight: 320, maxHeight: 380)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                        Text("La lecture dépend des droits, du pays et des conditions de la plateforme. Le lecteur et ses commandes restent visibles.").font(.footnote).foregroundStyle(.secondary)
+                        if let fallback = page.fallback {
+                            Button("Si indisponible, ouvrir la page officielle ici") { openBrowser(fallback, title: page.title) }.font(.subheadline)
+                        }
+                        Spacer(minLength: 0)
+                    }.padding(16)
+                }.navigationTitle(page.title).navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Fermer") { providerPage = nil } } }
+            }.id(page.id)
+        }
+    }
 
     private let pink = Color(red: 1, green: 0.48, blue: 0.71)
     private let orange = Color(red: 1, green: 0.70, blue: 0.43)
@@ -376,38 +488,50 @@ struct ContentView: View {
     }
     var body: some View {
         ZStack {
-            background
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack {
-                        Text("listn.").font(.system(size: 48, weight: .black, design: .rounded)).tracking(-4)
-                            .foregroundStyle(LinearGradient(colors: [orange, pink, purple], startPoint: .leading, endPoint: .trailing))
-                        Spacer()
-                        Button { showSources = true } label: { Image(systemName: "gearshape.fill").font(.title2).padding(10) }
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .accessibilityLabel("Configurer les sources musicales")
-                    }
-                    if tab == 0 { home }
-                    if tab == 1 { searchView }
-                    if tab == 2 { Text("Tes favoris.").font(.largeTitle.bold()); songList }
-                    Text(store.message).font(.footnote).foregroundStyle(.secondary)
-                }.padding(20)
-            }.scrollIndicators(.hidden)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 10) {
-            VStack(spacing: 10) {
-                if let song = store.current { miniPlayer(song) }
-                GlassEffectContainer(spacing: 12) {
-                    HStack(spacing: 6) {
+            background.allowsHitTesting(false)
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        HStack {
+                            Text("listn.").font(.system(size: 48, weight: .black, design: .rounded)).tracking(-4)
+                                .foregroundStyle(LinearGradient(colors: [orange, pink, purple], startPoint: .leading, endPoint: .trailing))
+                            Spacer()
+                            Button { showSources = true } label: { Image(systemName: "gearshape.fill").font(.title2).padding(10) }
+                                .glassEffect(.regular.interactive(), in: .circle)
+                                .accessibilityLabel("Configurer les sources musicales")
+                        }
+                        if tab == 0 { home }
+                        if tab == 1 { searchView }
+                        if tab == 2 { Text("Tes favoris.").font(.largeTitle.bold()); songList }
+                        Text(store.message).font(.footnote).foregroundStyle(.secondary)
+                    }.padding(20)
+                }
+                .id(tab)
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                // Separate layout region: the scroll view cannot sit under the controls.
+                VStack(spacing: 8) {
+                    if let song = store.current { miniPlayer(song) }
+                    HStack(spacing: 4) {
                         tabButton(0, "house.fill", "Accueil")
                         tabButton(1, "magnifyingglass", "Recherche")
                         tabButton(2, "heart.fill", "Favoris")
-                    }.padding(6).glassEffect(.regular, in: .capsule)
+                    }
+                    .padding(5)
+                    .background { Capsule().fill(.ultraThinMaterial).allowsHitTesting(false) }
+                    .overlay { Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1).allowsHitTesting(false) }
                 }
-            }.padding(.horizontal, 16).padding(.bottom, 5)
+                .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 5)
+                .background { Color(red: 0.10, green: 0.06, blue: 0.17).opacity(0.96).ignoresSafeArea(edges: .bottom).allowsHitTesting(false) }
+                .layoutPriority(1)
+            }
         }
         .sheet(isPresented: $expanded) { if let song = store.current { fullPlayer(song) } }
         .sheet(isPresented: $showSources) { sourceSettings }
+        .sheet(item: $providerPage) { page in providerView(page) }
+        .onChange(of: scenePhase) { _, phase in if phase == .background { providerPage = nil } }
         .task { await store.search("") }
     }
     var home: some View {
@@ -445,6 +569,14 @@ struct ContentView: View {
                 TextField("Artistes, titres…", text: $term).submitLabel(.search).onSubmit { submitSearch() }
                 Button { submitSearch() } label: { Image(systemName: "arrow.right.circle.fill").font(.title2) }
             }.padding(16).glassEffect(.regular, in: .capsule)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Ouvrir un lien musical").font(.subheadline.weight(.semibold))
+                HStack {
+                    TextField("Lien YouTube ou SoundCloud", text: $providerLink).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.go).onSubmit { openProviderLink() }
+                    Button { openProviderLink() } label: { Image(systemName: "play.circle.fill").font(.title2) }.accessibilityLabel("Ouvrir le lecteur officiel")
+                }.padding(12).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                if !linkError.isEmpty { Text(linkError).font(.caption).foregroundStyle(.secondary) }
+            }
             universalResults
             Text("Audius · lecture audio").font(.title2.bold())
             songList
@@ -455,17 +587,17 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 14) {
             if !universal.query.isEmpty {
                 Text("Écouter sur les plateformes").font(.title2.bold())
-                Button { openExternal(youtubeSearch(universal.query)) } label: { Label("Rechercher sur YouTube", systemImage: "play.rectangle.fill").frame(maxWidth: .infinity).padding(12) }.glassEffect(.regular.interactive(), in: .capsule)
-                Button { openExternal(soundcloudSearch(universal.query)) } label: { Label("Rechercher sur SoundCloud", systemImage: "waveform").frame(maxWidth: .infinity).padding(12) }.glassEffect(.regular.interactive(), in: .capsule)
-                Text("La lecture s’ouvre dans le service officiel. Certaines pistes peuvent être payantes, indisponibles ou accompagnées de publicités.").font(.caption).foregroundStyle(.secondary)
+                Button { openBrowser(youtubeSearch(universal.query), title: "YouTube") } label: { Label("Rechercher sur YouTube", systemImage: "play.rectangle.fill").frame(maxWidth: .infinity).padding(12) }.glassEffect(.regular.interactive(), in: .capsule)
+                Button { openBrowser(soundcloudSearch(universal.query), title: "SoundCloud") } label: { Label("Rechercher sur SoundCloud", systemImage: "waveform").frame(maxWidth: .infinity).padding(12) }.glassEffect(.regular.interactive(), in: .capsule)
+                Text("La recherche s’ouvre dans une fenêtre intégrée à listn. Les vidéos compatibles utilisent le lecteur officiel visible. Certaines pistes peuvent être payantes, indisponibles ou accompagnées de publicités.").font(.caption).foregroundStyle(.secondary)
                 if !youtubeKey.isEmpty {
                     Text("YouTube · vidéos").font(.title2.bold())
                     ForEach(universal.videos) { video in
-                        Button { openExternal(serviceURL("https://www.youtube.com/watch", ["v":video.id])) } label: {
+                        Button { openYouTube(video.id) } label: {
                             HStack {
                                 AsyncImage(url: video.snippet.thumbnails?["default"]?.url) { img in img.resizable().scaledToFill() } placeholder: { Color.purple.opacity(0.3) }.frame(width: 76, height: 48).clipShape(RoundedRectangle(cornerRadius: 8))
                                 VStack(alignment: .leading) { Text(video.snippet.title).lineLimit(2); Text(video.snippet.channelTitle).font(.caption).foregroundStyle(.secondary) }
-                                Spacer(); Image(systemName: "arrow.up.right.square")
+                                Spacer(); Image(systemName: "play.rectangle")
                             }.padding(8)
                         }.buttonStyle(.plain)
                     }
@@ -481,8 +613,8 @@ struct ContentView: View {
                             Spacer()
                         }
                         HStack {
-                            Button("YouTube") { openExternal(youtubeSearch(recording.artist + " " + recording.title + " official audio")) }
-                            Button("SoundCloud") { openExternal(soundcloudSearch(recording.artist + " " + recording.title)) }
+                            Button("YouTube") { openBrowser(youtubeSearch(recording.artist + " " + recording.title + " official audio"), title: "YouTube") }
+                            Button("SoundCloud") { openBrowser(soundcloudSearch(recording.artist + " " + recording.title), title: "SoundCloud") }
                             Spacer()
                             Button { openExternal(URL(string: "https://musicbrainz.org/recording/" + recording.id)) } label: { Image(systemName: "info.circle") }.accessibilityLabel("Fiche MusicBrainz")
                         }.font(.caption).buttonStyle(.bordered)
@@ -515,12 +647,12 @@ struct ContentView: View {
                 Section("Sources disponibles sans compte") {
                     Text("Audius : lecture native des pistes autorisées.")
                     Text("MusicBrainz : références musicales et liens de recherche.")
-                    Text("YouTube et SoundCloud : ouverture de la recherche officielle.")
+                    Text("YouTube et SoundCloud : recherche dans une fenêtre intégrée et lecteurs officiels pour les liens compatibles.")
                 }
                 Section("YouTube · recherche intégrée facultative") {
                     SecureField("Clé API YouTube Data v3", text: $youtubeKey).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Link("Créer une clé API (quota gratuit)", destination: URL(string: "https://console.cloud.google.com/apis/library/youtube.googleapis.com")!)
-                    Text("Active YouTube Data API v3 dans Google Cloud et crée une clé. Restreins-la à cette API. Ne publie jamais ta clé dans GitHub. Les vidéos s’ouvrent dans YouTube.").font(.caption)
+                    Text("Active YouTube Data API v3 dans Google Cloud et crée une clé. Restreins-la à cette API. Ne publie jamais ta clé dans GitHub. Les résultats compatibles s’ouvrent dans le lecteur YouTube intégré.").font(.caption)
                 }
                 Section("Jamendo · lecture intégrée facultative") {
                     TextField("Client ID Jamendo", text: $jamendoID).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -564,9 +696,10 @@ struct ContentView: View {
     }
     func tabButton(_ index: Int, _ icon: String, _ label: String) -> some View {
         Button { tab = index; if index == 0 { universal.reset(); Task { await store.search("") } } else if index == 2 { universal.reset(); store.songs = []; Task { await store.favoriteSongs() } } else if index == 1 { store.songs = []; submitSearch() } } label: {
-            VStack(spacing: 4) { Image(systemName: icon).font(.system(size: 19)); Text(label).font(.caption2.weight(.medium)) }.frame(maxWidth: .infinity).padding(.vertical, 9)
+            VStack(spacing: 4) { Image(systemName: icon).font(.system(size: 19)); Text(label).font(.caption2.weight(.medium)) }.frame(maxWidth: .infinity, minHeight: 52)
                 .foregroundStyle(tab == index ? pink : .white).background(tab == index ? .white.opacity(0.10) : .clear, in: Capsule())
-        }.buttonStyle(.plain)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(tab == index ? .isSelected : [])
     }
     func miniPlayer(_ song: Song) -> some View {
         HStack(spacing: 10) {
