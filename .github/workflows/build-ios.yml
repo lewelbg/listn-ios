@@ -25,8 +25,8 @@ jobs:
             -sdk iphoneos \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            MARKETING_VERSION=0.4.3 \
-            CURRENT_PROJECT_VERSION=43 \
+            MARKETING_VERSION=0.4.5 \
+            CURRENT_PROJECT_VERSION=45 \
             CONFIGURATION_BUILD_DIR="$PWD/build" \
             build
 
@@ -63,11 +63,11 @@ jobs:
           with zipfile.ZipFile('listn.ipa') as archive:
               info = plistlib.loads(archive.read('Payload/listn.app/Info.plist'))
               assert 'audio' in info['UIBackgroundModes']
-              assert info['CFBundleShortVersionString'] == '0.4.3'
+              assert info['CFBundleShortVersionString'] == '0.4.5'
           print('IPA: mode audio et version verifies')
           PY
 
       - uses: actions/upload-artifact@v4
         with:
-          name: listn-IPA
+          name: listn-IPA-0.4.5
           path: listn.ipa
