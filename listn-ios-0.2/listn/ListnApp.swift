@@ -19,10 +19,66 @@ struct Song: Codable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, title, user, artwork, duration
         case isStreamable = "is_streamable"
+        case streamGated = "is_stream_gated"
+        case available = "is_available"
+        case streamConditions = "stream_conditions"
     }
-    var coverURL: URL? { URL(string: artwork?["480x480"] ?? artwork?["150x150"] ?? "") }
+    var coverURL: URL? {
+        guard let value = artwork?["480x480"] ?? artwork?["150x150"] ?? artwork?["1000x1000"],
+              let url = URL(string: value), url.scheme == "https" else { return nil }
+        return url
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        guard !id.isEmpty, !title.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Titre ou identifiant vide"))
+        }
+        user = (try? c.decode(User.self, forKey: .user)) ?? User(name: "Artiste inconnu")
+        artwork = (try? c.decode([String: String?].self, forKey: .artwork))?.compactMapValues { $0 }
+        func flag(_ key: CodingKeys) -> Bool? {
+            if let value = try? c.decode(Bool.self, forKey: key) { return value }
+            if let value = try? c.decode(String.self, forKey: key) {
+                switch value.lowercased() { case "true", "1": return true; case "false", "0": return false; default: return nil }
+            }
+            if let value = try? c.decode(Int.self, forKey: key), value == 0 || value == 1 { return value == 1 }
+            return nil
+        }
+        // Never treat unknown availability as authorization to stream.
+        isStreamable = flag(.isStreamable) == true && flag(.streamGated) != true && flag(.available) != false
+        if let n = try? c.decode(Int.self, forKey: .duration) { duration = n }
+        else if let n = try? c.decode(String.self, forKey: .duration) { duration = Int(n) }
+        else { duration = nil }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(user, forKey: .user)
+        try c.encodeIfPresent(artwork, forKey: .artwork)
+        try c.encodeIfPresent(isStreamable, forKey: .isStreamable)
+        try c.encodeIfPresent(duration, forKey: .duration)
+    }
 }
-struct TrackResponse: Decodable { let data: [Song] }
+struct TrackResponse: Decodable {
+    let data: [Song]
+    let skipped: Int
+    private enum CodingKeys: String, CodingKey { case data }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var list = try c.nestedUnkeyedContainer(forKey: .data)
+        var songs: [Song] = []
+        var rejected = 0
+        while !list.isAtEnd {
+            let item = try list.superDecoder()
+            if let song = try? Song(from: item) { songs.append(song) }
+            else { rejected += 1 }
+        }
+        data = songs
+        skipped = rejected
+    }
+}
 
 @MainActor
 final class MusicStore: ObservableObject {
@@ -64,11 +120,30 @@ final class MusicStore: ObservableObject {
         guard let url = components.url else { return }
         do {
             let (data, response) = try await URLSession.shared.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            guard requestID == token else { return }
+            guard (200...299).contains(http.statusCode) else {
+                message = "Catalogue indisponible : Audius HTTP \(http.statusCode)."
+                return
+            }
             let result = try JSONDecoder().decode(TrackResponse.self, from: data)
             guard requestID == token else { return }
-            songs = result.data.filter { $0.isStreamable == true }
-            message = songs.isEmpty ? "Aucun titre accessible trouvé." : "\(songs.count) titres accessibles · Audius"
+            var seen = Set<String>()
+            songs = result.data.filter { $0.isStreamable == true && seen.insert($0.id).inserted }
+            if songs.isEmpty && result.skipped > 0 {
+                message = "Aucun titre compatible · \(result.skipped) entrée(s) illisible(s)."
+            } else {
+                message = songs.isEmpty ? "Aucun titre accessible trouvé." : "\(songs.count) titres accessibles · Audius"
+            }
+        } catch let error as DecodingError {
+            guard requestID == token else { return }
+            let context: DecodingError.Context
+            switch error {
+            case .dataCorrupted(let c), .typeMismatch(_, let c), .valueNotFound(_, let c), .keyNotFound(_, let c): context = c
+            @unknown default: message = "Réponse Audius illisible."; return
+            }
+            let path = context.codingPath.map(\.stringValue).joined(separator: ".")
+            message = "Réponse Audius illisible (\(path.isEmpty ? "racine JSON" : path))."
         } catch { if requestID == token { message = "Catalogue indisponible : \(error.localizedDescription)" } }
     }
     func play(_ song: Song) async {
