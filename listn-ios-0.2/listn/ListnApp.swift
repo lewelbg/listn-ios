@@ -4,6 +4,7 @@ import AVFoundation
 import UniformTypeIdentifiers
 import MediaPlayer
 import UIKit
+import WebKit
 
 @main
 struct ListnApp: App {
@@ -319,6 +320,7 @@ final class MusicStore: ObservableObject {
             player.play(); updateNowPlaying(); loadNowPlayingArtwork(song)
         } catch { playbackError = error.localizedDescription; loadingAudio = false }
     }
+    func pauseForAudiomack() { player.pause() }
     func resume() {
         guard current != nil else { return }
         do { try AVAudioSession.sharedInstance().setCategory(.playback); try AVAudioSession.sharedInstance().setActive(true); player.play() }
@@ -422,8 +424,11 @@ struct ContentView: View {
     @State private var expanded = false
     @State private var showSettings = false
     @State private var importing = false
+    @State private var audiomackLink = ""
+    @State private var audiomackSelection: AudiomackSelection?
+    @State private var audiomackError: String?
     @State private var searchTask: Task<Void, Never>?
-    private let appVersion = "0.5.0"
+    private let appVersion = "0.6.0"
     private let pink = Color(red: 1, green: 0.48, blue: 0.71)
     private let orange = Color(red: 1, green: 0.70, blue: 0.43)
     private let purple = Color(red: 0.61, green: 0.40, blue: 0.96)
@@ -494,6 +499,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $expanded) { if let song = store.current { fullPlayer(song) } }
         .sheet(isPresented: $showSettings) { settings }
+        .sheet(item: $audiomackSelection) { item in AudiomackPlayerSheet(item: item) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             switch result { case .success(let urls): Task { await store.importAudio(urls) }; case .failure(let error): store.playbackError = error.localizedDescription }
         }
@@ -523,6 +529,7 @@ struct ContentView: View {
                     }
                 }
             }
+            audiomackSection(query: "")
             catalogSections
         }
     }
@@ -535,7 +542,38 @@ struct ContentView: View {
                 Button { load(term) } label: { Image(systemName: "arrow.right.circle.fill").font(.title2) }
             }.padding(16).glassEffect(.regular, in: .capsule)
             if !localMatches.isEmpty { Text("Mes fichiers").font(.title2.bold()); songRows(localMatches) }
+            audiomackSection(query: term)
             catalogSections
+        }
+    }
+    private func openAudiomack(_ raw: String, title: String = "Audiomack") {
+        guard let url = AudiomackSelection.embedURL(raw) else {
+            audiomackError = "Colle un lien Audiomack complet vers un morceau, un album ou une playlist."
+            return
+        }
+        audiomackError = nil
+        store.pauseForAudiomack()
+        audiomackSelection = AudiomackSelection(title: title, url: url)
+    }
+    private func audiomackSection(query: String) -> some View {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = AudiomackExample.examples.filter { q.isEmpty || ($0.artist + " " + $0.title).localizedStandardContains(q) }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Audiomack · expérimental").font(.title2.bold())
+            Text("Lecteur officiel intégré, sans clé API. Sélection de test, pas une recherche complète du catalogue.").font(.caption).foregroundStyle(.secondary)
+            ForEach(matches) { item in
+                Button { openAudiomack(item.link, title: item.artist + " — " + item.title) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "waveform").font(.title2).foregroundStyle(pink).frame(width: 40, height: 40)
+                        VStack(alignment: .leading) { Text(item.title).font(.headline); Text(item.artist).font(.caption).foregroundStyle(.secondary) }
+                        Spacer(); Image(systemName: "play.circle.fill").font(.title2)
+                    }.padding(9).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            if matches.isEmpty { Text("Aucun résultat dans cette sélection de test. Tu peux ajouter un lien public ci-dessous.").font(.caption).foregroundStyle(.secondary) }
+            TextField("Lien audiomack.com/…", text: $audiomackLink).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().padding(12).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            Button { openAudiomack(audiomackLink) } label: { Label("Ouvrir le lecteur intégré", systemImage: "play.circle").frame(maxWidth: .infinity).padding(10) }.buttonStyle(.borderedProminent).tint(pink)
+            if let error = audiomackError { Text(error).font(.caption).foregroundStyle(pink) }
         }
     }
     var catalogSections: some View {
@@ -650,6 +688,99 @@ struct ContentView: View {
                 Section("Sources") { Text("Audius : titres accessibles en lecture native. Aucun compte YouTube requis."); Text("Fichiers audio : import depuis Fichiers et écoute hors connexion.") }
                 Section("Jamendo facultatif") { TextField("Client ID Jamendo", text: $jamendoID).textInputAutocapitalization(.never).autocorrectionDisabled(); Link("Obtenir un identifiant", destination: URL(string: "https://devportal.jamendo.com/")!); Text("Usage personnel selon les conditions de Jamendo.").font(.caption) }
             }.navigationTitle("Réglages").toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { showSettings = false; if tab != 2 { load(tab == 0 ? "" : term) } } } }
+        }
+    }
+}
+
+
+// Public Audiomack links and official embed routes. No API credentials or extracted streams.
+struct AudiomackExample: Identifiable {
+    let artist: String
+    let title: String
+    let link: String
+    var id: String { link }
+    static let examples: [Self] = [
+        .init(artist: "Lagui", title: "Dégun", link: "https://audiomack.com/lagui-6914d93e0c03f/song/degun"),
+        .init(artist: "Lagui", title: "AUX ARMES", link: "https://audiomack.com/lagui-6914d93e0c03f/song/aux-armes"),
+        .init(artist: "Lagui", title: "Bob Marley", link: "https://audiomack.com/lagui-6914d93e0c03f/song/bob-marley"),
+        .init(artist: "Jul", title: "Mise à jour (album)", link: "https://audiomack.com/jul/album/mise-a-jour"),
+        .init(artist: "PNL", title: "Au DD", link: "https://audiomack.com/pnl/song/au-dd"),
+        .init(artist: "PNL", title: "Shenmue", link: "https://audiomack.com/pnl/song/shenmue"),
+        .init(artist: "Werenoi", title: "Téléphérique", link: "https://audiomack.com/werenoi/song/telepherique"),
+        .init(artist: "Werenoi", title: "C63", link: "https://audiomack.com/werenoi/song/c63"),
+        .init(artist: "Le Crime", title: "A.B.T", link: "https://audiomack.com/le-crime/song/abt"),
+        .init(artist: "Le Crime, TK", title: "Love D'une Tana", link: "https://audiomack.com/le-crime/song/love-dune-tana"),
+        .init(artist: "2ZG", title: "PANAME", link: "https://audiomack.com/2zg-1/song/paname"),
+        .init(artist: "2ZG", title: "SAC À MAIN", link: "https://audiomack.com/2zg-1/song/sac-a-main")
+    ]
+}
+struct AudiomackSelection: Identifiable {
+    let id = UUID()
+    let title: String
+    let url: URL
+    static func embedURL(_ raw: String) -> URL? {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: cleaned), let c = URLComponents(url: url, resolvingAgainstBaseURL: false), c.scheme?.lowercased() == "https", let host = c.host?.lowercased(), ["audiomack.com", "www.audiomack.com"].contains(host), c.user == nil, c.password == nil, c.port == nil else { return nil }
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard parts.count == 3 else { return nil }
+        let type = parts[1]
+        guard ["song", "album", "playlist"].contains(type) else { return nil }
+        let slugOK: (String) -> Bool = { $0.range(of: "^[a-zA-Z0-9_-]+$", options: .regularExpression) != nil }
+        guard slugOK(parts[0]), slugOK(parts[2]) else { return nil }
+        return URL(string: "https://audiomack.com/embed/\(type)/\(parts[0])/\(parts[2])")
+    }
+}
+struct AudiomackPlayerSheet: View {
+    let item: AudiomackSelection
+    @Environment(\.dismiss) private var dismiss
+    @State private var failure: String?
+    @State private var reloadID = UUID()
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(item.title).font(.title2.bold())
+                Text("Appuie sur Lecture dans le lecteur Audiomack. Sa pochette et ses commandes restent celles de la plateforme.").font(.footnote).foregroundStyle(.secondary)
+                AudiomackWebPlayer(url: item.url, failure: $failure).id(reloadID).frame(minHeight: 280, maxHeight: .infinity).clipShape(RoundedRectangle(cornerRadius: 16))
+                if let failure {
+                    Text(failure).font(.footnote).foregroundStyle(.orange)
+                    Button("Réessayer") { self.failure = nil; reloadID = UUID() }.buttonStyle(.bordered)
+                }
+                Text("Test : disponibilité et lecture en arrière-plan non garanties. Fermer ce lecteur peut arrêter la musique.").font(.caption).foregroundStyle(.secondary)
+            }.padding(20).navigationTitle("Audiomack").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Fermer") { dismiss() } } }
+        }
+    }
+}
+struct AudiomackWebPlayer: UIViewRepresentable {
+    let url: URL
+    @Binding var failure: String?
+    func makeCoordinator() -> Coordinator { Coordinator(failure: $failure) }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = context.coordinator
+        web.load(URLRequest(url: url))
+        return web
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+    }
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        @Binding var failure: String?
+        init(failure: Binding<String?>) { _failure = failure }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failure = error.localizedDescription }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failure = error.localizedDescription }
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse, response.statusCode >= 400 { failure = "Audiomack : erreur HTTP \(response.statusCode)." }
+            decisionHandler(.allow)
+        }
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if let scheme = action.request.url?.scheme?.lowercased(), !["https", "http", "about", "blob", "data"].contains(scheme) { decisionHandler(.cancel); return }
+            decisionHandler(.allow)
         }
     }
 }
