@@ -2,8 +2,10 @@ name: Build listn IPA
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+
+concurrency:
+  group: listn-ipa-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -15,6 +17,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Lire la version depuis le code
+        id: version
+        run: |
+          python3 - <<'PYVER'
+          import os, re
+          from pathlib import Path
+          source = Path('listn-ios-0.2/listn/ListnApp.swift').read_text()
+          version = re.search(r'private let appVersion = "(\d+\.\d+\.\d+)"', source).group(1)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'version={version}\n')
+          PYVER
+
       - name: Compiler listn
         working-directory: listn-ios-0.2
         run: |
@@ -25,8 +39,8 @@ jobs:
             -sdk iphoneos \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            MARKETING_VERSION=0.4.5 \
-            CURRENT_PROJECT_VERSION=45 \
+            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             CONFIGURATION_BUILD_DIR="$PWD/build" \
             build
 
@@ -63,11 +77,11 @@ jobs:
           with zipfile.ZipFile('listn.ipa') as archive:
               info = plistlib.loads(archive.read('Payload/listn.app/Info.plist'))
               assert 'audio' in info['UIBackgroundModes']
-              assert info['CFBundleShortVersionString'] == '0.4.5'
+              assert info['CFBundleShortVersionString'] == '${{ steps.version.outputs.version }}'
           print('IPA: mode audio et version verifies')
           PY
 
       - uses: actions/upload-artifact@v4
         with:
-          name: listn-IPA-0.4.5
+          name: listn-IPA-${{ steps.version.outputs.version }}
           path: listn.ipa
