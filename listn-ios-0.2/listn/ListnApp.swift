@@ -243,45 +243,6 @@ struct JamendoPage: Decodable {
     struct Header: Decodable { let status: String; let error_message: String? }
     let headers: Header; let results: [JamendoTrack]
 }
-struct VideoResult: Decodable, Identifiable {
-    struct VideoID: Decodable { let videoId: String? }
-    struct Snippet: Decodable {
-        struct Thumbnail: Decodable { let url: URL }
-        let title: String; let channelTitle: String; let thumbnails: [String: Thumbnail]?
-    }
-    let video: VideoID; let snippet: Snippet
-    enum CodingKeys: String, CodingKey { case video = "id"; case snippet }
-    var id: String { video.videoId ?? "" }
-}
-struct VideoPage: Decodable { let items: [VideoResult]; let nextPageToken: String? }
-// Only expose known Google error identifiers; never display keys or raw response bodies.
-func youtubeFailure(_ status: Int, _ payload: Data) -> String {
-    let root = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
-    let error = root?["error"] as? [String: Any]
-    let legacy = (error?["errors"] as? [[String: Any]] ?? []).compactMap { $0["reason"] as? String }
-    let details = (error?["details"] as? [[String: Any]] ?? []).compactMap { $0["reason"] as? String }
-    let reasons = Set(legacy + details)
-    let explanation: String
-    if !reasons.isDisjoint(with: ["API_KEY_INVALID", "keyInvalid", "API_KEY_EXPIRED", "keyExpired"]) {
-        explanation = "Clé API invalide ou expirée. Vérifie la clé dans Sources musicales."
-    } else if !reasons.isDisjoint(with: ["SERVICE_DISABLED", "accessNotConfigured", "apiNotActivated"]) {
-        explanation = "YouTube Data API v3 non activée dans le projet de cette clé."
-    } else if !reasons.isDisjoint(with: ["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED"]) || status == 429 {
-        explanation = "Quota ou limite de requêtes atteint. Consulte les quotas Google Cloud."
-    } else if !reasons.isDisjoint(with: ["API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED", "API_KEY_IP_ADDRESS_BLOCKED", "API_KEY_ANDROID_APP_BLOCKED", "API_KEY_IOS_APP_BLOCKED", "ipRefererBlocked", "refererBlocked"]) {
-        explanation = "Restrictions de clé incompatibles. Vérifie les restrictions dans Google Cloud."
-    } else if status == 403 || status == 401 {
-        explanation = "Accès refusé. Vérifie l’activation, les restrictions et le quota de la clé."
-    } else if status == 400 {
-        explanation = "Requête refusée. Vérifie la clé et sa configuration."
-    } else if (500...599).contains(status) {
-        explanation = "Service YouTube temporairement indisponible."
-    } else {
-        explanation = "Réponse inattendue du service YouTube."
-    }
-    return "HTTP \(status) · \(explanation)"
-}
-
 func serviceURL(_ base: String, _ items: [String: String]) -> URL? {
     var c = URLComponents(string: base)
     c?.queryItems = items.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -305,46 +266,41 @@ actor MusicBrainzThrottle {
 }
 @MainActor final class UniversalCatalog: ObservableObject {
     @Published var recordings: [RecordingResult] = []
-    @Published var videos: [VideoResult] = []
     @Published var jamendo: [Song] = []
     @Published var messages: [String: String] = [:]
     @Published var loading = false
     @Published var query = ""
     @Published var moreRecordings = false
     @Published var moreJamendo = false
-    @Published var moreVideos = false
     private var token = UUID()
     private var mbOffset = 0, jamOffset = 0
-    private var videoToken: String?
     private let throttle = MusicBrainzThrottle()
     private let pageSize = 30
-    func reset() { token = UUID(); loading = false; query = ""; recordings = []; videos = []; jamendo = []; messages = [:]; moreRecordings = false; moreJamendo = false; moreVideos = false }
-    func search(_ term: String, youtubeKey: String, jamendoID: String) async {
+    func reset() { token = UUID(); loading = false; query = ""; recordings = []; jamendo = []; messages = [:]; moreRecordings = false; moreJamendo = false }
+    func search(_ term: String, jamendoID: String) async {
         reset(); query = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
-        mbOffset = 0; jamOffset = 0; videoToken = nil
-        moreRecordings = true; moreJamendo = !jamendoID.isEmpty; moreVideos = !youtubeKey.isEmpty
-        await page(youtubeKey: youtubeKey, jamendoID: jamendoID)
+        mbOffset = 0; jamOffset = 0
+        moreRecordings = true; moreJamendo = !jamendoID.isEmpty
+        await page(jamendoID: jamendoID)
     }
-    func page(youtubeKey: String, jamendoID: String) async {
+    func page(jamendoID: String) async {
         guard !loading, !query.isEmpty else { return }
         let request = token, term = query
         loading = true
         defer { if token == request { loading = false } }
         async let mb: Void = loadRecordings(term, request)
-        async let yt: Void = loadVideos(term, youtubeKey, request)
         async let jm: Void = loadJamendo(term, jamendoID, request)
-        _ = await (mb, yt, jm)
+        _ = await (mb, jm)
     }
-    private func data(_ url: URL, userAgent: String? = nil, headers: [String: String] = [:]) async throws -> Data {
+    private func data(_ url: URL, userAgent: String? = nil) async throws -> Data {
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let userAgent { req.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
-        for (key,value) in headers { req.setValue(value, forHTTPHeaderField: key) }
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard (200...299).contains(http.statusCode) else {
-            let description = url.host == "youtube.googleapis.com" ? youtubeFailure(http.statusCode, data) : "HTTP \(http.statusCode)"
+            let description = "HTTP \(http.statusCode)"
             throw NSError(domain: "Catalogue", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: description])
         }
         return data
@@ -353,7 +309,7 @@ actor MusicBrainzThrottle {
     func links(for recording: RecordingResult) async throws -> [URL] {
         try await throttle.reserve()
         guard let url = serviceURL("https://musicbrainz.org/ws/2/recording/" + recording.id, ["inc": "url-rels", "fmt": "json"]) else { throw URLError(.badURL) }
-        let payload = try await data(url, userAgent: "ListnIOS/0.4.4 (https://github.com/lewelbg/listn-ios)")
+        let payload = try await data(url, userAgent: "ListnIOS/0.4.5 (https://github.com/lewelbg/listn-ios)")
         let result = try JSONDecoder().decode(RecordingLinks.self, from: payload)
         var seen = Set<URL>()
         return (result.relations ?? []).compactMap { $0.url.flatMap { URL(string: $0.resource) } }
@@ -365,36 +321,13 @@ actor MusicBrainzThrottle {
         do {
             try await throttle.reserve(); guard token == request else { return }
             guard let url = serviceURL("https://musicbrainz.org/ws/2/recording/", ["query": luceneText(term), "fmt": "json", "limit": String(pageSize), "offset": String(offset)]) else { return }
-            let payload = try await data(url, userAgent: "ListnIOS/0.4.4 (https://github.com/lewelbg/listn-ios)")
+            let payload = try await data(url, userAgent: "ListnIOS/0.4.5 (https://github.com/lewelbg/listn-ios)")
             let result = try JSONDecoder().decode(RecordingPage.self, from: payload)
             guard token == request else { return }
             var ids = Set(recordings.map(\.id)); recordings += result.recordings.filter { ids.insert($0.id).inserted }
             mbOffset += result.recordings.count; moreRecordings = !result.recordings.isEmpty && mbOffset < result.count
             messages["MusicBrainz"] = recordings.isEmpty ? "Aucun enregistrement trouvé." : "\(recordings.count) résultats affichés · références, pas de flux audio."
         } catch { if token == request { messages["MusicBrainz"] = "Recherche indisponible : \(error.localizedDescription)" } }
-    }
-    private func loadVideos(_ term: String, _ key: String, _ request: UUID) async {
-        guard token == request, moreVideos, !key.isEmpty else { return }
-        var params = ["part": "snippet", "q": term, "type": "video", "videoCategoryId": "10", "videoEmbeddable": "true", "videoSyndicated": "true", "maxResults": "25", "regionCode": "FR"]
-        if let videoToken { params["pageToken"] = videoToken }
-        guard let url = serviceURL("https://youtube.googleapis.com/youtube/v3/search", params) else { return }
-        do {
-            let payload = try await data(url, headers: ["X-Goog-Api-Key": key])
-            let result = try JSONDecoder().decode(VideoPage.self, from: payload)
-            guard token == request else { return }
-            var ids = Set(videos.map(\.id)); videos += result.items.filter { !$0.id.isEmpty && ids.insert($0.id).inserted }
-            videoToken = result.nextPageToken; moreVideos = videoToken != nil
-            messages["YouTube"] = videos.isEmpty ? "Aucune vidéo musicale trouvée." : "\(videos.count) vidéos · lecteur YouTube intégré si autorisé."
-        } catch {
-            guard token == request else { return }
-            if error is DecodingError {
-                messages["YouTube"] = "Réponse reçue, mais format YouTube non reconnu."
-            } else if (error as NSError).domain == "Catalogue" {
-                messages["YouTube"] = error.localizedDescription
-            } else {
-                messages["YouTube"] = "Erreur de connexion YouTube (code \((error as NSError).code)). Vérifie Internet puis relance la recherche."
-            }
-        }
     }
     private func loadJamendo(_ term: String, _ key: String, _ request: UUID) async {
         guard token == request, moreJamendo, !key.isEmpty else { return }
@@ -482,9 +415,10 @@ struct ContentView: View {
     @State private var term = ""
     @State private var expanded = false
     @StateObject private var universal = UniversalCatalog()
-    @AppStorage("listn.youtube.apiKey") private var youtubeKey = ""
     @AppStorage("listn.jamendo.clientID") private var jamendoID = ""
     @State private var showSources = false
+    @State private var showReferences = false
+    private let appVersion = "0.4.5"
     @State private var providerPage: ProviderPage?
     @State private var browserPage: ProviderPage?
     @State private var linkedURLs: [URL] = []
@@ -499,10 +433,9 @@ struct ContentView: View {
     private func submitSearch() {
         lookupToken = UUID(); selectedRecording = nil; linkedURLs = []; lookupBusy = false
         let q = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        let yt = youtubeKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let jm = jamendoID.trimmingCharacters(in: .whitespacesAndNewlines)
         Task { await store.search(q) }
-        Task { await universal.search(q, youtubeKey: yt, jamendoID: jm) }
+        Task { await universal.search(q, jamendoID: jm) }
     }
     private func closeProvider() { providerPage = nil }
     private func playNative(_ song: Song) {
@@ -542,7 +475,7 @@ struct ContentView: View {
                 let links = try await universal.links(for: recording)
                 guard lookupToken == token else { return }
                 linkedURLs = links
-                lookupMessage = links.isEmpty ? "Aucun lien de lecture associé à cette fiche. Recherche une vidéo avec la clé YouTube gratuite ou utilise un lien compatible." : "Liens associés à cette fiche. Choisis un lecteur."
+                lookupMessage = links.isEmpty ? "Aucun lien de lecture associé à cette fiche. Utilise Chercher pour consulter les lecteurs officiels, ou les résultats audio disponibles." : "Liens associés à cette fiche. Choisis un lecteur."
             } catch {
                 guard lookupToken == token else { return }
                 lookupMessage = "Liens indisponibles : " + error.localizedDescription
@@ -597,16 +530,20 @@ struct ContentView: View {
         ZStack {
             background.allowsHitTesting(false)
             VStack(spacing: 0) {
+                HStack {
+                    Text("listn.").font(.system(size: 42, weight: .black, design: .rounded)).tracking(-3)
+                        .foregroundStyle(LinearGradient(colors: [orange, pink, purple], startPoint: .leading, endPoint: .trailing))
+                    Text("v" + appVersion).font(.caption.monospaced().weight(.medium))
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .background(.white.opacity(0.10), in: Capsule())
+                        .accessibilityLabel("Version " + appVersion)
+                    Spacer()
+                    Button { showSources = true } label: { Image(systemName: "gearshape.fill").font(.title2).padding(10) }
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .accessibilityLabel("Configurer les sources musicales")
+                }.padding(.horizontal, 20).padding(.vertical, 6)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
-                        HStack {
-                            Text("listn.").font(.system(size: 48, weight: .black, design: .rounded)).tracking(-4)
-                                .foregroundStyle(LinearGradient(colors: [orange, pink, purple], startPoint: .leading, endPoint: .trailing))
-                            Spacer()
-                            Button { showSources = true } label: { Image(systemName: "gearshape.fill").font(.title2).padding(10) }
-                                .glassEffect(.regular.interactive(), in: .circle)
-                                .accessibilityLabel("Configurer les sources musicales")
-                        }
                         if tab == 0 { home }
                         if tab == 1 { searchView }
                         if tab == 2 { Text("Tes favoris.").font(.largeTitle.bold()); songList }
@@ -644,7 +581,11 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background && providerPage?.kind == .youtube { closeProvider() }
         }
-        .task { await store.search("") }
+        .task {
+            // Legacy YouTube credentials are no longer used or retained.
+            UserDefaults.standard.removeObject(forKey: "listn.youtube.apiKey")
+            await store.search("")
+        }
     }
     var home: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -689,39 +630,21 @@ struct ContentView: View {
                 }.padding(12).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
                 if !linkError.isEmpty { Text(linkError).font(.caption).foregroundStyle(.secondary) }
             }
-            universalResults
             Text("Audius · lecture audio").font(.title2.bold())
             songList
+            universalResults
         }
     }
 
     var universalResults: some View {
         VStack(alignment: .leading, spacing: 14) {
             if !universal.query.isEmpty {
-                Text("Lecture intégrée").font(.title2.bold())
-                if youtubeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button { showSources = true } label: {
-                        Label("Activer la recherche YouTube gratuite", systemImage: "key.fill").frame(maxWidth: .infinity).padding(12)
-                    }.glassEffect(.regular.interactive(), in: .capsule)
-                    Text("Une clé API personnelle permet de trouver les vidéos directement ici, sans ouvrir de page de recherche.").font(.caption).foregroundStyle(.secondary)
-                }
-                Button { openBrowser(youtubeSearch(universal.query), title: "YouTube") } label: { Label("Recherche web YouTube (secours)", systemImage: "play.rectangle.fill").frame(maxWidth: .infinity).padding(12) }.glassEffect(.regular.interactive(), in: .capsule)
-                Button { openBrowser(soundcloudSearch(universal.query), title: "SoundCloud") } label: { Label("Recherche web SoundCloud (secours)", systemImage: "waveform").frame(maxWidth: .infinity).padding(12) }.glassEffect(.regular.interactive(), in: .capsule)
+                Text("Autres sources · lecteurs officiels").font(.title2.bold())
+                Button { openBrowser(youtubeSearch(universal.query), title: "YouTube") } label: { Label("Chercher sur YouTube (sans clé)", systemImage: "play.rectangle.fill").frame(maxWidth: .infinity).padding(12) }.glassEffect(.regular.interactive(), in: .capsule)
+                Button { openBrowser(soundcloudSearch(universal.query), title: "SoundCloud") } label: { Label("Chercher sur SoundCloud", systemImage: "waveform").frame(maxWidth: .infinity).padding(12) }.glassEffect(.regular.interactive(), in: .capsule)
                 Text("La recherche s’ouvre dans une fenêtre intégrée à listn. Les vidéos compatibles utilisent le lecteur officiel visible. Certaines pistes peuvent être payantes, indisponibles ou accompagnées de publicités.").font(.caption).foregroundStyle(.secondary)
-                if !youtubeKey.isEmpty {
-                    Text("YouTube · vidéos").font(.title2.bold())
-                    ForEach(universal.videos) { video in
-                        Button { openYouTube(video.id) } label: {
-                            HStack {
-                                AsyncImage(url: video.snippet.thumbnails?["default"]?.url) { img in img.resizable().scaledToFill() } placeholder: { Color.purple.opacity(0.3) }.frame(width: 76, height: 48).clipShape(RoundedRectangle(cornerRadius: 8))
-                                VStack(alignment: .leading) { Text(video.snippet.title).lineLimit(2); Text(video.snippet.channelTitle).font(.caption).foregroundStyle(.secondary) }
-                                Spacer(); Image(systemName: "play.rectangle")
-                            }.padding(8)
-                        }.buttonStyle(.plain)
-                    }
-                    if let message = universal.messages["YouTube"] { Text(message).font(.caption).foregroundStyle(.secondary) }
-                }
-                Text("MusicBrainz · catalogue musical").font(.title2.bold())
+                DisclosureGroup(isExpanded: $showReferences) {
+                VStack(alignment: .leading, spacing: 10) {
                 Text("Les fiches ne contiennent pas de flux audio. Recherche leurs liens associés pour ouvrir un lecteur intégré quand c’est possible.").font(.caption).foregroundStyle(.secondary)
                 ForEach(universal.recordings) { recording in
                     VStack(alignment: .leading, spacing: 6) {
@@ -732,9 +655,6 @@ struct ContentView: View {
                         }
                         HStack {
                             Button { findLinkedPlayers(recording) } label: { Label("Lecteurs intégrés", systemImage: "play.circle") }
-                            if !youtubeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Button("Vidéos") { term = recording.artist + " " + recording.title; submitSearch() }
-                            }
                             Menu("Chercher") {
                                 Button("YouTube") { openBrowser(youtubeSearch(recording.artist + " " + recording.title), title: "YouTube") }
                                 Button("SoundCloud") { openBrowser(soundcloudSearch(recording.artist + " " + recording.title), title: "SoundCloud") }
@@ -759,6 +679,10 @@ struct ContentView: View {
                     }.padding(10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
                 }
                 if let message = universal.messages["MusicBrainz"] { Text(message).font(.caption).foregroundStyle(.secondary) }
+                }
+                } label: {
+                    Text("MusicBrainz · fiches sans audio").font(.headline)
+                }
                 if !jamendoID.isEmpty {
                     Text("Jamendo · lecture audio").font(.title2.bold())
                     ForEach(universal.jamendo) { song in
@@ -773,8 +697,8 @@ struct ContentView: View {
                     if let message = universal.messages["Jamendo"] { Text(message).font(.caption).foregroundStyle(.secondary) }
                 }
                 if universal.loading { ProgressView().frame(maxWidth: .infinity) }
-                else if universal.moreRecordings || universal.moreVideos || universal.moreJamendo {
-                    Button { Task { await universal.page(youtubeKey: youtubeKey.trimmingCharacters(in: .whitespacesAndNewlines), jamendoID: jamendoID.trimmingCharacters(in: .whitespacesAndNewlines)) } } label: { Label("Autres résultats", systemImage: "arrow.down.circle").padding(12).frame(maxWidth: .infinity) }.glassEffect(.regular.interactive(), in: .capsule)
+                else if universal.moreRecordings || universal.moreJamendo {
+                    Button { Task { await universal.page(jamendoID: jamendoID.trimmingCharacters(in: .whitespacesAndNewlines)) } } label: { Label("Autres résultats", systemImage: "arrow.down.circle").padding(12).frame(maxWidth: .infinity) }.glassEffect(.regular.interactive(), in: .capsule)
                 }
             } else { Text("Entre un artiste ou un titre pour interroger les catalogues.").font(.caption).foregroundStyle(.secondary) }
         }
@@ -782,22 +706,23 @@ struct ContentView: View {
     var sourceSettings: some View {
         NavigationStack {
             Form {
+                Section("À propos") {
+                    LabeledContent("Version listn.", value: appVersion)
+                    LabeledContent("Version du bundle iOS", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Inconnue")
+                    LabeledContent("Build", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "Inconnu")
+                    Text("Aucune clé YouTube n’est requise ni utilisée. Les lecteurs officiels peuvent néanmoins refuser certaines pistes.").font(.caption)
+                }
                 Section("Sources disponibles sans compte") {
                     Text("Audius : lecture native des pistes autorisées.")
                     Text("MusicBrainz : références musicales et liens de recherche.")
                     Text("YouTube et SoundCloud : recherche dans une fenêtre intégrée et lecteurs officiels pour les liens compatibles.")
-                }
-                Section("YouTube · recherche intégrée facultative") {
-                    SecureField("Clé API YouTube Data v3", text: $youtubeKey).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Link("Créer une clé API (quota gratuit)", destination: URL(string: "https://console.cloud.google.com/apis/library/youtube.googleapis.com")!)
-                    Text("Active YouTube Data API v3 dans Google Cloud et crée une clé. Restreins-la à cette API. Ne publie jamais ta clé dans GitHub. Les résultats compatibles s’ouvrent dans le lecteur YouTube intégré.").font(.caption)
                 }
                 Section("Jamendo · lecture intégrée facultative") {
                     TextField("Client ID Jamendo", text: $jamendoID).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Link("Inscription développeur Jamendo", destination: URL(string: "https://devportal.jamendo.com/")!)
                     Text("Usage personnel non commercial, selon les conditions de Jamendo. Les identifiants sont enregistrés localement, pas dans le dépôt.").font(.caption)
                 }
-                Section("Confidentialité") { Text("Les recherches sont envoyées aux services activés. Les identifiants sont stockés dans les préférences locales iOS, pas dans le trousseau sécurisé.").font(.caption) }
+                Section("Confidentialité") { Text("Les recherches sont envoyées aux services activés. L’identifiant Jamendo facultatif est stocké dans les préférences locales iOS, pas dans le trousseau sécurisé.").font(.caption) }
             }.navigationTitle("Sources musicales").toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { showSources = false; if tab == 1 { submitSearch() } } } }
         }
     }
