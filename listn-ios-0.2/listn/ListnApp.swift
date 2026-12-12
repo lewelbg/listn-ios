@@ -254,6 +254,34 @@ struct VideoResult: Decodable, Identifiable {
     var id: String { video.videoId ?? "" }
 }
 struct VideoPage: Decodable { let items: [VideoResult]; let nextPageToken: String? }
+// Only expose known Google error identifiers; never display keys or raw response bodies.
+func youtubeFailure(_ status: Int, _ payload: Data) -> String {
+    let root = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
+    let error = root?["error"] as? [String: Any]
+    let legacy = (error?["errors"] as? [[String: Any]] ?? []).compactMap { $0["reason"] as? String }
+    let details = (error?["details"] as? [[String: Any]] ?? []).compactMap { $0["reason"] as? String }
+    let reasons = Set(legacy + details)
+    let explanation: String
+    if !reasons.isDisjoint(with: ["API_KEY_INVALID", "keyInvalid", "API_KEY_EXPIRED", "keyExpired"]) {
+        explanation = "Clé API invalide ou expirée. Vérifie la clé dans Sources musicales."
+    } else if !reasons.isDisjoint(with: ["SERVICE_DISABLED", "accessNotConfigured", "apiNotActivated"]) {
+        explanation = "YouTube Data API v3 non activée dans le projet de cette clé."
+    } else if !reasons.isDisjoint(with: ["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED"]) || status == 429 {
+        explanation = "Quota ou limite de requêtes atteint. Consulte les quotas Google Cloud."
+    } else if !reasons.isDisjoint(with: ["API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED", "API_KEY_IP_ADDRESS_BLOCKED", "API_KEY_ANDROID_APP_BLOCKED", "API_KEY_IOS_APP_BLOCKED", "ipRefererBlocked", "refererBlocked"]) {
+        explanation = "Restrictions de clé incompatibles. Vérifie les restrictions dans Google Cloud."
+    } else if status == 403 || status == 401 {
+        explanation = "Accès refusé. Vérifie l’activation, les restrictions et le quota de la clé."
+    } else if status == 400 {
+        explanation = "Requête refusée. Vérifie la clé et sa configuration."
+    } else if (500...599).contains(status) {
+        explanation = "Service YouTube temporairement indisponible."
+    } else {
+        explanation = "Réponse inattendue du service YouTube."
+    }
+    return "HTTP \(status) · \(explanation)"
+}
+
 func serviceURL(_ base: String, _ items: [String: String]) -> URL? {
     var c = URLComponents(string: base)
     c?.queryItems = items.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -315,14 +343,17 @@ actor MusicBrainzThrottle {
         for (key,value) in headers { req.setValue(value, forHTTPHeaderField: key) }
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        guard (200...299).contains(http.statusCode) else { throw NSError(domain: "Catalogue", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]) }
+        guard (200...299).contains(http.statusCode) else {
+            let description = url.host == "youtube.googleapis.com" ? youtubeFailure(http.statusCode, data) : "HTTP \(http.statusCode)"
+            throw NSError(domain: "Catalogue", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: description])
+        }
         return data
     }
     // Shares the same MusicBrainz rate limiter as catalogue search.
     func links(for recording: RecordingResult) async throws -> [URL] {
         try await throttle.reserve()
         guard let url = serviceURL("https://musicbrainz.org/ws/2/recording/" + recording.id, ["inc": "url-rels", "fmt": "json"]) else { throw URLError(.badURL) }
-        let payload = try await data(url, userAgent: "ListnIOS/0.4.2 (https://github.com/lewelbg/listn-ios)")
+        let payload = try await data(url, userAgent: "ListnIOS/0.4.4 (https://github.com/lewelbg/listn-ios)")
         let result = try JSONDecoder().decode(RecordingLinks.self, from: payload)
         var seen = Set<URL>()
         return (result.relations ?? []).compactMap { $0.url.flatMap { URL(string: $0.resource) } }
@@ -334,7 +365,7 @@ actor MusicBrainzThrottle {
         do {
             try await throttle.reserve(); guard token == request else { return }
             guard let url = serviceURL("https://musicbrainz.org/ws/2/recording/", ["query": luceneText(term), "fmt": "json", "limit": String(pageSize), "offset": String(offset)]) else { return }
-            let payload = try await data(url, userAgent: "ListnIOS/0.4.2 (https://github.com/lewelbg/listn-ios)")
+            let payload = try await data(url, userAgent: "ListnIOS/0.4.4 (https://github.com/lewelbg/listn-ios)")
             let result = try JSONDecoder().decode(RecordingPage.self, from: payload)
             guard token == request else { return }
             var ids = Set(recordings.map(\.id)); recordings += result.recordings.filter { ids.insert($0.id).inserted }
@@ -346,7 +377,7 @@ actor MusicBrainzThrottle {
         guard token == request, moreVideos, !key.isEmpty else { return }
         var params = ["part": "snippet", "q": term, "type": "video", "videoCategoryId": "10", "videoEmbeddable": "true", "videoSyndicated": "true", "maxResults": "25", "regionCode": "FR"]
         if let videoToken { params["pageToken"] = videoToken }
-        guard let url = serviceURL("https://www.googleapis.com/youtube/v3/search", params) else { return }
+        guard let url = serviceURL("https://youtube.googleapis.com/youtube/v3/search", params) else { return }
         do {
             let payload = try await data(url, headers: ["X-Goog-Api-Key": key])
             let result = try JSONDecoder().decode(VideoPage.self, from: payload)
@@ -354,7 +385,16 @@ actor MusicBrainzThrottle {
             var ids = Set(videos.map(\.id)); videos += result.items.filter { !$0.id.isEmpty && ids.insert($0.id).inserted }
             videoToken = result.nextPageToken; moreVideos = videoToken != nil
             messages["YouTube"] = videos.isEmpty ? "Aucune vidéo musicale trouvée." : "\(videos.count) vidéos · lecteur YouTube intégré si autorisé."
-        } catch { if token == request { messages["YouTube"] = "API indisponible : \(error.localizedDescription). Utilise le lien de recherche YouTube." } }
+        } catch {
+            guard token == request else { return }
+            if error is DecodingError {
+                messages["YouTube"] = "Réponse reçue, mais format YouTube non reconnu."
+            } else if (error as NSError).domain == "Catalogue" {
+                messages["YouTube"] = error.localizedDescription
+            } else {
+                messages["YouTube"] = "Erreur de connexion YouTube (code \((error as NSError).code)). Vérifie Internet puis relance la recherche."
+            }
+        }
     }
     private func loadJamendo(_ term: String, _ key: String, _ request: UUID) async {
         guard token == request, moreJamendo, !key.isEmpty else { return }
@@ -694,6 +734,10 @@ struct ContentView: View {
                             Button { findLinkedPlayers(recording) } label: { Label("Lecteurs intégrés", systemImage: "play.circle") }
                             if !youtubeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Button("Vidéos") { term = recording.artist + " " + recording.title; submitSearch() }
+                            }
+                            Menu("Chercher") {
+                                Button("YouTube") { openBrowser(youtubeSearch(recording.artist + " " + recording.title), title: "YouTube") }
+                                Button("SoundCloud") { openBrowser(soundcloudSearch(recording.artist + " " + recording.title), title: "SoundCloud") }
                             }
                             Spacer()
                             Button { openExternal(URL(string: "https://musicbrainz.org/recording/" + recording.id)) } label: { Image(systemName: "info.circle") }.accessibilityLabel("Fiche MusicBrainz")
