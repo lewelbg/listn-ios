@@ -12,7 +12,6 @@ jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 30
-
     steps:
       - uses: actions/checkout@v4
 
@@ -26,14 +25,47 @@ jobs:
             -sdk iphoneos \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION=0.4.3 \
+            CURRENT_PROJECT_VERSION=43 \
             CONFIGURATION_BUILD_DIR="$PWD/build" \
             build
+
+      - name: Activer et verifier le mode audio dans le bundle non signe
+        working-directory: listn-ios-0.2
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          path = Path('build/listn.app/Info.plist')
+          with path.open('rb') as f:
+              info = plistlib.load(f)
+          modes = info.get('UIBackgroundModes', [])
+          if not isinstance(modes, list):
+              modes = [modes] if isinstance(modes, str) else []
+          if 'audio' not in modes:
+              modes.append('audio')
+          info['UIBackgroundModes'] = modes
+          with path.open('wb') as f:
+              plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
+          with path.open('rb') as f:
+              assert 'audio' in plistlib.load(f)['UIBackgroundModes']
+          print('UIBackgroundModes: audio confirme')
+          PY
+          /usr/bin/plutil -lint build/listn.app/Info.plist
 
       - name: Creer le fichier IPA
         run: |
           mkdir -p Payload
           cp -R listn-ios-0.2/build/listn.app Payload/
           zip -qry listn.ipa Payload
+          python3 - <<'PY'
+          import zipfile, plistlib
+          with zipfile.ZipFile('listn.ipa') as archive:
+              info = plistlib.loads(archive.read('Payload/listn.app/Info.plist'))
+              assert 'audio' in info['UIBackgroundModes']
+              assert info['CFBundleShortVersionString'] == '0.4.3'
+          print('IPA: mode audio et version verifies')
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
