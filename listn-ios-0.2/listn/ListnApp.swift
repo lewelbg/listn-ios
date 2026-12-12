@@ -201,7 +201,13 @@ final class MusicStore: ObservableObject {
     }
     func pauseForExternal() { player.pause() }
     func togglePlayback() async {
-        if player.timeControlStatus == .paused { player.play() } else { player.pause() }
+        if player.timeControlStatus == .paused {
+            do {
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                try AVAudioSession.sharedInstance().setActive(true)
+                player.play()
+            } catch { message = error.localizedDescription }
+        } else { player.pause() }
     }
     func toggleFavorite(_ song: Song) {
         if favorites.contains(song.id) { saved.removeAll { $0.id == song.id } }
@@ -481,6 +487,11 @@ struct ContentView: View {
         guard soundCloudTrackLink(url), let embed = serviceURL("https://w.soundcloud.com/player/", ["url": url.absoluteString, "auto_play": "false", "show_artwork": "true", "visual": "true"]) else { return }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         store.pauseForExternal()
+        // Use the official widget unchanged; iOS and the provider decide whether playback continues.
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch { store.message = "Session audio : " + error.localizedDescription }
         providerPage = ProviderPage(title: "SoundCloud", url: embed, kind: .soundcloud, fallback: url)
     }
     private func findLinkedPlayers(_ recording: RecordingResult) {
@@ -527,6 +538,8 @@ struct ContentView: View {
             OfficialEmbed(page: page).id(page.id).frame(height: 220)
                 .frame(maxWidth: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+            Text(page.kind == .youtube ? "YouTube : lecture au premier plan uniquement." : "SoundCloud : arrière-plan selon le lecteur officiel et iOS.")
+                .font(.caption2).foregroundStyle(.secondary)
         }.padding(8).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
     }
 
@@ -586,7 +599,11 @@ struct ContentView: View {
         .sheet(isPresented: $expanded) { if let song = store.current { fullPlayer(song) } }
         .sheet(isPresented: $showSources) { sourceSettings }
         .sheet(item: $browserPage) { page in OfficialBrowser(url: page.url).ignoresSafeArea() }
-        .onChange(of: scenePhase) { _, phase in if phase == .background { closeProvider() } }
+        // YouTube requires a visible player. Do not retain it in the background.
+        // Native audio and the official SoundCloud widget are not forcibly stopped here.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background && providerPage?.kind == .youtube { closeProvider() }
+        }
         .task { await store.search("") }
     }
     var home: some View {
