@@ -22,10 +22,18 @@ struct Song: Codable, Identifiable {
     let album: String?
     let streamURL: URL?
     let sourceURL: URL?
-    var source: String { id.hasPrefix("local:") ? "Import local" : id.hasPrefix("jamendo:") ? "Jamendo" : "Audius" }
+    let licenseURL: URL?
+    let catalogProvider: String?
+    var source: String {
+        if id.hasPrefix("local:") { return "Import local" }
+        if id.hasPrefix("jamendo:") { return "Jamendo" }
+        if id.hasPrefix("openverse:") { return catalogProvider ?? "Openverse" }
+        if id.hasPrefix("archive:") { return "Internet Archive" }
+        return "Audius"
+    }
     var artistName: String { user.name }
     enum CodingKeys: String, CodingKey {
-        case id, title, user, artwork, duration, album, streamURL, sourceURL
+        case id, title, user, artwork, duration, album, streamURL, sourceURL, licenseURL, catalogProvider
         case isStreamable = "is_streamable"
         case streamGated = "is_stream_gated"
         case available = "is_available"
@@ -48,6 +56,8 @@ struct Song: Codable, Identifiable {
         album = try? c.decode(String.self, forKey: .album)
         streamURL = try? c.decode(URL.self, forKey: .streamURL)
         sourceURL = try? c.decode(URL.self, forKey: .sourceURL)
+        licenseURL = try? c.decode(URL.self, forKey: .licenseURL)
+        catalogProvider = try? c.decode(String.self, forKey: .catalogProvider)
         user = (try? c.decode(User.self, forKey: .user)) ?? User(name: "Artiste inconnu")
         artwork = (try? c.decode([String: String?].self, forKey: .artwork))?.compactMapValues { $0 }
         func flag(_ key: CodingKeys) -> Bool? {
@@ -72,13 +82,19 @@ struct Song: Codable, Identifiable {
     init(localID: String, title: String, artist: String, duration: Int?, cover: String?, album: String? = nil) {
         id = "local:" + localID; self.title = title; user = User(name: artist)
         artwork = cover.map { ["480x480": $0] }; self.duration = duration; self.album = album
-        streamURL = nil; sourceURL = nil; isStreamable = true
+        streamURL = nil; sourceURL = nil; licenseURL = nil; catalogProvider = nil; isStreamable = true
     }
     init(jamendo t: JamendoTrack) {
         id = "jamendo:" + t.id; title = t.name; user = User(name: t.artist_name)
         artwork = t.image.map { ["480x480": $0] }; duration = t.duration; album = nil
         streamURL = URL(string: t.audio); sourceURL = URL(string: t.shareurl ?? "https://www.jamendo.com/track/" + t.id)
+        licenseURL = t.license_ccurl.flatMap(URL.init(string:)); catalogProvider = nil
         isStreamable = streamURL?.scheme == "https"
+    }
+    init(openID: String, title: String, artist: String, album: String?, duration: Int?, audio: URL, cover: URL?, page: URL, license: URL, provider: String) {
+        id = openID; self.title = title; user = User(name: artist); self.album = album; self.duration = duration
+        streamURL = audio; sourceURL = page; licenseURL = license; catalogProvider = provider
+        artwork = cover.map { ["image": $0.absoluteString] }; isStreamable = true
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -91,6 +107,8 @@ struct Song: Codable, Identifiable {
         try c.encodeIfPresent(album, forKey: .album)
         try c.encodeIfPresent(streamURL, forKey: .streamURL)
         try c.encodeIfPresent(sourceURL, forKey: .sourceURL)
+        try c.encodeIfPresent(licenseURL, forKey: .licenseURL)
+        try c.encodeIfPresent(catalogProvider, forKey: .catalogProvider)
     }
 }
 struct TrackResponse: Decodable {
@@ -355,7 +373,7 @@ final class MusicStore: ObservableObject {
         // Change the queue only once a playable source has been validated below.
         let url: URL?
         if song.source == "Import local" { url = localURL(song) }
-        else if song.source == "Jamendo" { url = song.streamURL }
+        else if song.id.hasPrefix("jamendo:") || song.id.hasPrefix("openverse:") || song.id.hasPrefix("archive:") { url = song.streamURL }
         else {
             let base = URL(string: "https://api.audius.co/v1/tracks")!.appendingPathComponent(song.id).appendingPathComponent("stream")
             var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
@@ -483,9 +501,148 @@ func serviceURL(_ base: String, _ items: [String: String]) -> URL? {
     }
 }
 
+// Public audio sources; no authentication, private endpoints or DRM handling.
+// Inspired by the provider separation in https://github.com/Losera/soundfetch.
+private func publicHTTPS(_ text: String?) -> URL? {
+    guard let text, let url = URL(string: text), url.scheme == "https", let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+    return url
+}
+private func openLicense(_ text: String?) -> URL? {
+    guard let text else { return nil }
+    let normalized = text.hasPrefix("http://creativecommons.org/") ? "https://" + String(text.dropFirst(7)) : text
+    guard let url = publicHTTPS(normalized), url.host == "creativecommons.org" else { return nil }
+    let parts = url.path.split(separator: "/").map(String.init)
+    if parts.count >= 2 && parts[0] == "licenses" && ["by", "by-sa", "by-nc", "by-nc-sa", "by-nd", "by-nc-nd"].contains(parts[1]) { return url }
+    if parts.count >= 2 && parts[0] == "publicdomain" && ["zero", "mark"].contains(parts[1]) { return url }
+    return nil
+}
+private struct OpenversePage: Decodable {
+    struct Audio: Decodable {
+        struct AudioSet: Decodable { let title: String? }
+        let id: String; let title: String?; let creator: String?; let url: String?
+        let foreign_landing_url: String?; let license_url: String?; let source: String?; let provider: String?
+        let category: String?; let duration: Double?; let thumbnail: String?; let filetype: String?; let audio_set: AudioSet?
+        var song: Song? {
+            guard category == "music", let title, !title.isEmpty, let creator, !creator.isEmpty,
+                  let media = publicHTTPS(url), let page = publicHTTPS(foreign_landing_url), let license = openLicense(license_url),
+                  let duration, duration.isFinite, duration >= 31000, duration <= 86_400_000 else { return nil }
+            let ext = (filetype ?? media.pathExtension).lowercased()
+            guard ["mp3", "m4a", "aac", "wav", "flac", "aiff", ""].contains(ext) else { return nil }
+            let name = (source ?? provider ?? "Openverse")
+            let label = name.lowercased() == "jamendo" ? "Jamendo · Openverse" : "Openverse · " + name
+            return Song(openID: "openverse:" + id, title: title, artist: creator, album: audio_set?.title, duration: Int(duration / 1000), audio: media, cover: publicHTTPS(thumbnail), page: page, license: license, provider: label)
+        }
+    }
+    let page_count: Int; let results: [Audio]
+}
+private struct ArchiveSearchPage: Decodable {
+    struct Response: Decodable { struct Doc: Decodable { let identifier: String }; let docs: [Doc]; let numFound: Int }
+    let response: Response
+}
+private struct ArchiveItem: Decodable {
+    struct Metadata: Decodable {
+        let title: String?; let creator: String?; let licenseurl: String?; let accessRestricted: Bool
+        enum CodingKeys: String, CodingKey { case title, creator, licenseurl; case restricted = "access-restricted-item" }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            func first(_ k: CodingKeys) -> String? { (try? c.decode(String.self, forKey: k)) ?? (try? c.decode([String].self, forKey: k))?.first }
+            title = first(.title); creator = first(.creator); licenseurl = first(.licenseurl)
+            let v = first(.restricted)?.lowercased(); accessRestricted = (try? c.decode(Bool.self, forKey: .restricted)) == true || ["true", "1", "yes"].contains(v ?? "")
+        }
+    }
+    struct File: Decodable {
+        let name: String; let title: String?; let creator: String?; let album: String?; let source: String?; let length: String?; let isPrivate: Bool
+        enum CodingKeys: String, CodingKey { case name, title, creator, album, source, length; case privateFlag = "private" }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = try c.decode(String.self, forKey: .name); title = try? c.decode(String.self, forKey: .title); creator = try? c.decode(String.self, forKey: .creator); album = try? c.decode(String.self, forKey: .album); source = try? c.decode(String.self, forKey: .source)
+            if let d = try? c.decode(Double.self, forKey: .length) { length = String(d) } else { length = try? c.decode(String.self, forKey: .length) }
+            let v = (try? c.decode(String.self, forKey: .privateFlag))?.lowercased(); isPrivate = (try? c.decode(Bool.self, forKey: .privateFlag)) == true || ["true", "1", "yes"].contains(v ?? "")
+        }
+        var seconds: Int? {
+            guard let length else { return nil }
+            let parts = length.split(separator: ":").compactMap { Double($0) }
+            guard !parts.isEmpty else { return nil }
+            let total = parts.reduce(0.0) { $0 * 60 + $1 }
+            return total.isFinite && total >= 31 && total <= 86400 ? Int(total) : nil
+        }
+    }
+    let metadata: Metadata; let files: [File]
+    func songs(id: String) -> [Song] {
+        guard !metadata.accessRestricted, let license = openLicense(metadata.licenseurl), let artist = metadata.creator, !artist.isEmpty else { return [] }
+        let page = URL(string: "https://archive.org/details/")!.appendingPathComponent(id)
+        let cover = URL(string: "https://archive.org/services/img/")!.appendingPathComponent(id)
+        let base = URL(string: "https://archive.org/download/")!.appendingPathComponent(id)
+        var seen = Set<String>()
+        return files.compactMap { file in
+            guard !file.isPrivate, file.source == "original", file.name.lowercased().hasSuffix(".mp3"), let duration = file.seconds else { return nil }
+            let parts = file.name.split(separator: "/").map(String.init)
+            guard !parts.isEmpty, !parts.contains(".."), !parts.contains(".") else { return nil }
+            let title = file.title ?? (file.name as NSString).deletingPathExtension
+            guard !title.isEmpty, seen.insert(title.lowercased()).inserted else { return nil }
+            let audio = parts.reduce(base) { $0.appendingPathComponent($1) }
+            return Song(openID: "archive:" + id + "/" + file.name, title: title, artist: file.creator ?? artist, album: file.album ?? metadata.title, duration: duration, audio: audio, cover: cover, page: page, license: license, provider: "Internet Archive")
+        }
+    }
+}
+@MainActor final class OpenCatalog: ObservableObject {
+    enum Kind { case openverse, archive }
+    let kind: Kind
+    @Published var songs: [Song] = []
+    @Published var message = ""
+    @Published var loading = false
+    @Published var hasMore = false
+    private var token = UUID(); private var page = 1; private var query = ""
+    init(kind: Kind) { self.kind = kind }
+    func reset() { token = UUID(); songs = []; message = ""; loading = false; hasMore = false; page = 1 }
+    func search(_ term: String) async {
+        guard !Task.isCancelled else { return }
+        reset(); query = term.trimmingCharacters(in: .whitespacesAndNewlines); hasMore = true; await loadMore()
+    }
+    private func data(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 18); request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard (200...299).contains(http.statusCode) else { throw NSError(domain: "Catalogue", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: http.statusCode == 429 ? "Limite de requêtes atteinte. Réessaie plus tard." : "HTTP \(http.statusCode)"]) }
+        return data
+    }
+    func loadMore() async {
+        guard hasMore, !loading else { return }
+        let request = token; let currentPage = page; let term = query.isEmpty ? "hip hop" : query
+        loading = true; message = "Recherche…"
+        defer { if token == request { loading = false } }
+        do {
+            var fresh: [Song] = []; var more = false
+            switch kind {
+            case .openverse:
+                guard let url = serviceURL("https://api.openverse.org/v1/audio/", ["q": term, "category": "music", "page_size": "20", "page": String(currentPage)]) else { throw URLError(.badURL) }
+                let result = try JSONDecoder().decode(OpenversePage.self, from: await data(url))
+                fresh = result.results.compactMap(\.song); more = currentPage < result.page_count
+            case .archive:
+                let escaped = term.replacingOccurrences(of: "\\", with: " ").replacingOccurrences(of: "\"", with: " ")
+                let q = "collection:netlabels AND mediatype:audio AND licenseurl:* AND (title:\"\(escaped)\" OR creator:\"\(escaped)\" OR subject:\"\(escaped)\")"
+                guard let url = serviceURL("https://archive.org/advancedsearch.php", ["q": q, "fl[]": "identifier", "rows": "5", "page": String(currentPage), "output": "json"]) else { throw URLError(.badURL) }
+                let result = try JSONDecoder().decode(ArchiveSearchPage.self, from: await data(url))
+                more = currentPage * 5 < result.response.numFound
+                for doc in result.response.docs {
+                    guard token == request, !Task.isCancelled else { return }
+                    let url = URL(string: "https://archive.org/metadata/")!.appendingPathComponent(doc.identifier)
+                    if let bytes = try? await data(url), let item = try? JSONDecoder().decode(ArchiveItem.self, from: bytes) { fresh += item.songs(id: doc.identifier) }
+                }
+            }
+            guard token == request, !Task.isCancelled else { return }
+            var ids = Set(songs.map(\.id)); songs += fresh.filter { ids.insert($0.id).inserted }
+            page += 1; hasMore = more
+            message = songs.isEmpty ? "Aucun fichier audio compatible sur les pages consultées." : "\(songs.count) titres référencés · lecture selon disponibilité de la source"
+        } catch { if token == request && !Task.isCancelled { message = error.localizedDescription } }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var store = MusicStore()
     @StateObject private var jamendo = JamendoCatalog()
+    @StateObject private var openCatalog = OpenCatalog(kind: .openverse)
+    @StateObject private var archiveCatalog = OpenCatalog(kind: .archive)
     @AppStorage("listn.jamendo.clientID") private var jamendoID = ""
     @State private var tab = 0
     @State private var term = ""
@@ -495,7 +652,7 @@ struct ContentView: View {
     @State private var showQueue = false
     @State private var groupByAlbum = false
     @State private var searchTask: Task<Void, Never>?
-    private let appVersion = "0.7.0"
+    private let appVersion = "0.8.0"
     private let pink = Color(red: 1, green: 0.48, blue: 0.71)
     private let orange = Color(red: 1, green: 0.70, blue: 0.43)
     private let purple = Color(red: 0.61, green: 0.40, blue: 0.96)
@@ -513,7 +670,9 @@ struct ContentView: View {
         searchTask = Task {
             async let audio: Void = store.search(query)
             async let jam: Void = jamendo.search(query, key: key)
-            _ = await (audio, jam)
+            async let open: Void = openCatalog.search(query)
+            async let archive: Void = archiveCatalog.search(query)
+            _ = await (audio, jam, open, archive)
         }
     }
     private func switchTab(_ index: Int) {
@@ -521,7 +680,7 @@ struct ContentView: View {
         tab = index
         if index == 0 { load("") }
         else if index == 1 { load(term) }
-        else { searchTask?.cancel(); jamendo.reset(); store.stopCatalogRequests() }
+        else { searchTask?.cancel(); jamendo.reset(); openCatalog.reset(); archiveCatalog.reset(); store.stopCatalogRequests() }
     }
     private var localMatches: [Song] {
         let q = term.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -627,9 +786,20 @@ struct ContentView: View {
                 if jamendo.loading { ProgressView() }
                 else if jamendo.hasMore { Button("Autres titres Jamendo") { Task { await jamendo.loadMore() } }.buttonStyle(.bordered) }
             }
-            if !store.busy && !jamendo.loading && store.songs.isEmpty && jamendo.songs.isEmpty {
+            openSection(openCatalog, title: "Openverse · musiques libres")
+            openSection(archiveCatalog, title: "Internet Archive · netlabels")
+            if !store.busy && !jamendo.loading && !openCatalog.loading && !archiveCatalog.loading && store.songs.isEmpty && jamendo.songs.isEmpty && openCatalog.songs.isEmpty && archiveCatalog.songs.isEmpty {
                 Text("Aucun morceau accessible dans les sources actives. Essaie un autre titre ou importe tes fichiers audio.").font(.footnote).foregroundStyle(.secondary)
             }
+        }
+    }
+    func openSection(_ catalog: OpenCatalog, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.title2.bold())
+            Text(catalog.message).font(.caption).foregroundStyle(.secondary)
+            songRows(catalog.songs)
+            if catalog.loading { ProgressView() }
+            else if catalog.hasMore { Button("Autres titres") { Task { await catalog.loadMore() } }.buttonStyle(.bordered) }
         }
     }
     var library: some View {
@@ -669,6 +839,11 @@ struct ContentView: View {
                     }.buttonStyle(.plain)
                     Button { store.toggleFavorite(song) } label: { Image(systemName: store.favorites.contains(song.id) ? "heart.fill" : "heart").foregroundStyle(pink).frame(width: 44, height: 44).contentShape(Rectangle()) }.buttonStyle(.plain)
                 }.padding(8).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 17))
+                .contextMenu {
+                    if let page = song.sourceURL { Link("Page originale", destination: page) }
+                    if let license = song.licenseURL { Link("Licence du morceau", destination: license) }
+                    Button { store.toggleFavorite(song) } label: { Label("Favori", systemImage: "heart") }
+                }
             }
         }
     }
@@ -720,6 +895,9 @@ struct ContentView: View {
             }
             Text(song.title).font(.title.bold()).multilineTextAlignment(.center).lineLimit(2)
             Text(song.artistName).foregroundStyle(.secondary)
+            if let license = song.licenseURL, let page = song.sourceURL {
+                HStack { Link("Source", destination: page); Link("Licence", destination: license) }.font(.caption)
+            }
             Slider(value: Binding(get: { min(store.elapsed, max(1, store.total)) }, set: { store.seek($0) }), in: 0...max(1, store.total)).tint(pink).disabled(store.total <= 0)
             HStack { Text(clock(store.elapsed)); Spacer(); Text(clock(store.total)) }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             if let error = store.playbackError { Text(error).font(.caption).foregroundStyle(pink) }
@@ -752,6 +930,12 @@ struct ContentView: View {
             Form {
                 Section("À propos") { LabeledContent("Version", value: version); LabeledContent("Build", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—") }
                 Section("Sources") { Text("Audius : titres accessibles en lecture native. Aucun compte YouTube requis."); Text("Fichiers audio : import depuis Fichiers et écoute hors connexion.") }
+                Section("Catalogues libres") {
+                    Text("Openverse et Internet Archive : recherche sans clé, lecture des fichiers audio publics sous licence ouverte. Appui long sur un titre pour consulter sa source et sa licence.")
+                    Link("MTG-Jamendo : archives audio", destination: URL(string: "https://github.com/MTG/mtg-jamendo-dataset")!)
+                    Link("Free Music Archive : archives audio", destination: URL(string: "https://github.com/music-data-mining/fma")!)
+                    Text("Pour les archives téléchargées sur PC : décompresse les fichiers audio, transfère le dossier dans Fichiers et importe-le depuis Bibliothèque. Les archives ne sont pas incluses dans l’app.").font(.caption)
+                }
                 Section("Jamendo facultatif") { TextField("Client ID Jamendo", text: $jamendoID).textInputAutocapitalization(.never).autocorrectionDisabled(); Link("Obtenir un identifiant", destination: URL(string: "https://devportal.jamendo.com/")!); Text("Usage personnel selon les conditions de Jamendo.").font(.caption) }
             }.navigationTitle("Réglages").toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { showSettings = false; if tab != 2 { load(tab == 0 ? "" : term) } } } }
         }
