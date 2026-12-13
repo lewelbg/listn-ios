@@ -4,7 +4,7 @@ import AVFoundation
 import UniformTypeIdentifiers
 import MediaPlayer
 import UIKit
-import WebKit
+import CryptoKit
 
 @main
 struct ListnApp: App {
@@ -19,12 +19,13 @@ struct Song: Codable, Identifiable {
     let artwork: [String: String]?
     let isStreamable: Bool?
     let duration: Int?
+    let album: String?
     let streamURL: URL?
     let sourceURL: URL?
     var source: String { id.hasPrefix("local:") ? "Import local" : id.hasPrefix("jamendo:") ? "Jamendo" : "Audius" }
     var artistName: String { user.name }
     enum CodingKeys: String, CodingKey {
-        case id, title, user, artwork, duration, streamURL, sourceURL
+        case id, title, user, artwork, duration, album, streamURL, sourceURL
         case isStreamable = "is_streamable"
         case streamGated = "is_stream_gated"
         case available = "is_available"
@@ -44,6 +45,7 @@ struct Song: Codable, Identifiable {
         guard !id.isEmpty, !title.isEmpty else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Titre ou identifiant vide"))
         }
+        album = try? c.decode(String.self, forKey: .album)
         streamURL = try? c.decode(URL.self, forKey: .streamURL)
         sourceURL = try? c.decode(URL.self, forKey: .sourceURL)
         user = (try? c.decode(User.self, forKey: .user)) ?? User(name: "Artiste inconnu")
@@ -67,14 +69,14 @@ struct Song: Codable, Identifiable {
         else if let n = try? c.decode(String.self, forKey: .duration) { duration = Int(n) }
         else { duration = nil }
     }
-    init(localID: String, title: String, artist: String, duration: Int?, cover: String?) {
+    init(localID: String, title: String, artist: String, duration: Int?, cover: String?, album: String? = nil) {
         id = "local:" + localID; self.title = title; user = User(name: artist)
-        artwork = cover.map { ["480x480": $0] }; self.duration = duration
+        artwork = cover.map { ["480x480": $0] }; self.duration = duration; self.album = album
         streamURL = nil; sourceURL = nil; isStreamable = true
     }
     init(jamendo t: JamendoTrack) {
         id = "jamendo:" + t.id; title = t.name; user = User(name: t.artist_name)
-        artwork = t.image.map { ["480x480": $0] }; duration = t.duration
+        artwork = t.image.map { ["480x480": $0] }; duration = t.duration; album = nil
         streamURL = URL(string: t.audio); sourceURL = URL(string: t.shareurl ?? "https://www.jamendo.com/track/" + t.id)
         isStreamable = streamURL?.scheme == "https"
     }
@@ -86,6 +88,7 @@ struct Song: Codable, Identifiable {
         try c.encodeIfPresent(artwork, forKey: .artwork)
         try c.encodeIfPresent(isStreamable, forKey: .isStreamable)
         try c.encodeIfPresent(duration, forKey: .duration)
+        try c.encodeIfPresent(album, forKey: .album)
         try c.encodeIfPresent(streamURL, forKey: .streamURL)
         try c.encodeIfPresent(sourceURL, forKey: .sourceURL)
     }
@@ -130,8 +133,32 @@ final class MusicStore: ObservableObject {
     @Published var importMessage = ""
     private var timeObserver: Any?
     private var endObservation: AnyCancellable?
-    private var playQueue: [Song] = []
-    private var queueIndex = 0
+    @Published private(set) var playQueue: [Song] = []
+    @Published private(set) var queueIndex = 0
+    @Published private(set) var shuffleEnabled = false
+    @Published private(set) var repeatMode = 0 // 0 off, 1 all, 2 one
+    @Published private(set) var importingAudio = false
+    private var originalQueue: [Song] = []
+    var canNext: Bool { queueIndex + 1 < playQueue.count || (repeatMode == 1 && !playQueue.isEmpty) }
+    func toggleShuffle() {
+        shuffleEnabled.toggle()
+        guard let song = current, !playQueue.isEmpty else { return }
+        if shuffleEnabled {
+            originalQueue = playQueue
+            playQueue = [song] + playQueue.filter { $0.id != song.id }.shuffled()
+            queueIndex = 0
+        } else {
+            playQueue = originalQueue
+            if let index = playQueue.firstIndex(where: { $0.id == song.id }) { queueIndex = index }
+            else { playQueue.insert(song, at: 0); queueIndex = 0 }
+        }
+        updateNowPlaying()
+    }
+    func cycleRepeat() { repeatMode = (repeatMode + 1) % 3; updateNowPlaying() }
+    func chooseQueueItem(_ index: Int) async {
+        guard playQueue.indices.contains(index) else { return }
+        await play(playQueue[index])
+    }
     private var nowPlayingToken = UUID()
     private var artworkTask: Task<Void, Never>?
     private let remote = MPRemoteCommandCenter.shared()
@@ -159,7 +186,8 @@ final class MusicStore: ObservableObject {
         endObservation = NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime).receive(on: DispatchQueue.main).sink { [weak self] note in
             Task { @MainActor in
                 guard let self, let item = note.object as? AVPlayerItem, item === self.player.currentItem else { return }
-                if self.queueIndex + 1 < self.playQueue.count { await self.next() }
+                if self.repeatMode == 2, let song = self.current { await self.play(song) }
+                else if self.canNext { await self.next() }
                 else { self.player.pause(); self.seek(0) }
             }
         }
@@ -259,39 +287,72 @@ final class MusicStore: ObservableObject {
         guard let url = localURL(song) else { return nil }
         return UIImage(contentsOfFile: url.appendingPathExtension("jpg").path)
     }
+    nonisolated private static func digest(_ url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hash = SHA256()
+        do {
+            while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty { hash.update(data: chunk) }
+            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch { return nil }
+    }
     func importAudio(_ urls: [URL]) async {
-        var imported = 0
-        for url in urls {
-            let granted = url.startAccessingSecurityScopedResource()
-            defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let ext = url.pathExtension.lowercased()
-                guard ["mp3", "m4a", "aac", "wav", "aiff", "aif", "flac", "caf"].contains(ext) else { continue }
-                let name = UUID().uuidString + "." + ext
-                let target = try localDirectory().appendingPathComponent(name)
-                try FileManager.default.copyItem(at: url, to: target)
-                let asset = AVURLAsset(url: target)
-                guard (try? await asset.load(.isPlayable)) == true else { try? FileManager.default.removeItem(at: target); continue }
-                let metadata = (try? await asset.load(.commonMetadata)) ?? []
-                let titleItem = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierTitle).first
-                let artistItem = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierArtist).first
-                let artworkItem = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierArtwork).first
-                let title: String? = try? await titleItem?.load(.stringValue)
-                let artist: String? = try? await artistItem?.load(.stringValue)
-                let length = (try? await asset.load(.duration))?.seconds
-                if let raw = try? await artworkItem?.load(.dataValue), let image = UIImage(data: raw), let jpg = image.jpegData(compressionQuality: 0.85) { try? jpg.write(to: target.appendingPathExtension("jpg"), options: .atomic) }
-                let duration = length.flatMap { $0.isFinite && $0 >= 0 && $0 < Double(Int.max) ? Int($0) : nil }
-                localSongs.append(Song(localID: name, title: title ?? url.deletingPathExtension().lastPathComponent, artist: artist ?? "Artiste inconnu", duration: duration, cover: nil))
-                imported += 1
-            } catch { message = "Import : " + error.localizedDescription }
+        guard !importingAudio else { return }
+        importingAudio = true
+        defer { importingAudio = false }
+        importMessage = "Analyse des fichiers…"
+        let extensions: Set<String> = ["mp3", "m4a", "aac", "wav", "aiff", "aif", "flac", "caf"]
+        var imported = 0, duplicates = 0, failed = 0
+        var hashes = Set<String>()
+        let existing = localSongs.compactMap { localURL($0) }
+        hashes = await Task.detached(priority: .utility) { Set(existing.compactMap { Self.digest($0) }) }.value
+        for root in urls {
+            let granted = root.startAccessingSecurityScopedResource()
+            defer { if granted { root.stopAccessingSecurityScopedResource() } }
+            var candidates: [URL] = []
+            if (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                if let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+                    for case let file as URL in enumerator {
+                        if let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]), values.isRegularFile == true, values.isSymbolicLink != true, extensions.contains(file.pathExtension.lowercased()) { candidates.append(file) }
+                    }
+                } else { failed += 1 }
+            } else if extensions.contains(root.pathExtension.lowercased()) { candidates = [root] }
+            for url in candidates {
+                if Task.isCancelled { break }
+                let hash = await Task.detached(priority: .utility) { Self.digest(url) }.value
+                if let hash, hashes.contains(hash) { duplicates += 1; continue }
+                var copied: URL?
+                do {
+                    let name = UUID().uuidString + "." + url.pathExtension.lowercased()
+                    let target = try localDirectory().appendingPathComponent(name)
+                    try FileManager.default.copyItem(at: url, to: target)
+                    copied = target
+                    let asset = AVURLAsset(url: target)
+                    guard (try? await asset.load(.isPlayable)) == true else { try? FileManager.default.removeItem(at: target); failed += 1; continue }
+                    let metadata = (try? await asset.load(.commonMetadata)) ?? []
+                    let titleItem = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierTitle).first
+                    let artistItem = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierArtist).first
+                    let albumItem = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierAlbumName).first
+                    let artworkItem = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierArtwork).first
+                    let title: String? = try? await titleItem?.load(.stringValue)
+                    let artist: String? = try? await artistItem?.load(.stringValue)
+                    let album: String? = try? await albumItem?.load(.stringValue)
+                    let length = (try? await asset.load(.duration))?.seconds
+                    if let raw = try? await artworkItem?.load(.dataValue), let image = UIImage(data: raw), let jpg = image.jpegData(compressionQuality: 0.85) { try? jpg.write(to: target.appendingPathExtension("jpg"), options: .atomic) }
+                    let duration = length.flatMap { $0.isFinite && $0 >= 0 && $0 < Double(Int.max) ? Int($0) : nil }
+                    localSongs.append(Song(localID: name, title: title ?? url.deletingPathExtension().lastPathComponent, artist: artist ?? "Artiste inconnu", duration: duration, cover: nil, album: album))
+                    if let hash { hashes.insert(hash) }
+                    imported += 1
+                    if let data = try? JSONEncoder().encode(localSongs) { UserDefaults.standard.set(data, forKey: "listn.local.songs") }
+                    importMessage = "Import : \(imported) ajoutés · \(duplicates) doublons"
+                } catch { if let copied { try? FileManager.default.removeItem(at: copied) }; failed += 1 }
+            }
         }
-        if let data = try? JSONEncoder().encode(localSongs) { UserDefaults.standard.set(data, forKey: "listn.local.songs") }
-        importMessage = "\(imported) fichier(s) audio importé(s)."
+        importMessage = "\(imported) ajoutés · \(duplicates) doublons · \(failed) erreurs."
     }
     func play(_ song: Song, queue: [Song]? = nil) async {
         guard song.isStreamable != false else { playbackError = "Ce titre n’est pas accessible en streaming."; return }
-        if let queue { playQueue = queue; queueIndex = queue.firstIndex { $0.id == song.id } ?? 0 }
-        else if playQueue.isEmpty { playQueue = [song]; queueIndex = 0 }
+        // Change the queue only once a playable source has been validated below.
         let url: URL?
         if song.source == "Import local" { url = localURL(song) }
         else if song.source == "Jamendo" { url = song.streamURL }
@@ -305,6 +366,11 @@ final class MusicStore: ObservableObject {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try AVAudioSession.sharedInstance().setActive(true)
+            if let queue {
+                originalQueue = queue.contains(where: { $0.id == song.id }) ? queue : [song] + queue
+                playQueue = shuffleEnabled ? [song] + originalQueue.filter { $0.id != song.id }.shuffled() : originalQueue
+            } else if !playQueue.contains(where: { $0.id == song.id }) { playQueue = [song]; originalQueue = playQueue }
+            queueIndex = playQueue.firstIndex { $0.id == song.id } ?? 0
             playbackError = nil; elapsed = 0; total = Double(max(0, song.duration ?? 0)); loadingAudio = true
             let item = AVPlayerItem(url: url)
             current = song; nowPlayingToken = UUID(); artworkTask?.cancel()
@@ -320,7 +386,6 @@ final class MusicStore: ObservableObject {
             player.play(); updateNowPlaying(); loadNowPlayingArtwork(song)
         } catch { playbackError = error.localizedDescription; loadingAudio = false }
     }
-    func pauseForAudiomack() { player.pause() }
     func resume() {
         guard current != nil else { return }
         do { try AVAudioSession.sharedInstance().setCategory(.playback); try AVAudioSession.sharedInstance().setActive(true); player.play() }
@@ -329,8 +394,11 @@ final class MusicStore: ObservableObject {
     func togglePlayback() async {
         if player.timeControlStatus == .paused { if player.currentItem?.status == .failed, let song = current { await play(song) } else { resume() } } else { player.pause() }
     }
-    func next() async { guard queueIndex + 1 < playQueue.count else { return }; queueIndex += 1; await play(playQueue[queueIndex]) }
-    func previous() async { if elapsed > 3 || queueIndex == 0 { seek(0) } else { queueIndex -= 1; await play(playQueue[queueIndex]) } }
+    func next() async {
+        guard canNext else { return }
+        await chooseQueueItem(queueIndex + 1 < playQueue.count ? queueIndex + 1 : 0)
+    }
+    func previous() async { if elapsed > 3 || queueIndex == 0 { seek(0) } else { await chooseQueueItem(queueIndex - 1) } }
     func seek(_ seconds: Double) { guard seconds.isFinite, total > 0 else { return }; player.seek(to: CMTime(seconds: min(max(0, seconds), total), preferredTimescale: 600)); elapsed = min(max(0, seconds), total); updateNowPlaying() }
     private func updateNowPlaying() {
         guard let song = current else { return }
@@ -340,7 +408,7 @@ final class MusicStore: ObservableObject {
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? 1.0 : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        remote.nextTrackCommand.isEnabled = queueIndex + 1 < playQueue.count
+        remote.nextTrackCommand.isEnabled = canNext
         remote.previousTrackCommand.isEnabled = current != nil
     }
     private func loadNowPlayingArtwork(_ song: Song) {
@@ -424,11 +492,10 @@ struct ContentView: View {
     @State private var expanded = false
     @State private var showSettings = false
     @State private var importing = false
-    @State private var audiomackLink = ""
-    @State private var audiomackSelection: AudiomackSelection?
-    @State private var audiomackError: String?
+    @State private var showQueue = false
+    @State private var groupByAlbum = false
     @State private var searchTask: Task<Void, Never>?
-    private let appVersion = "0.6.0"
+    private let appVersion = "0.7.0"
     private let pink = Color(red: 1, green: 0.48, blue: 0.71)
     private let orange = Color(red: 1, green: 0.70, blue: 0.43)
     private let purple = Color(red: 0.61, green: 0.40, blue: 0.96)
@@ -458,7 +525,7 @@ struct ContentView: View {
     }
     private var localMatches: [Song] {
         let q = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        return q.isEmpty ? store.localSongs : store.localSongs.filter { ($0.title + " " + $0.artistName).localizedCaseInsensitiveContains(q) }
+        return q.isEmpty ? store.localSongs : store.localSongs.filter { ($0.title + " " + $0.artistName + " " + ($0.album ?? "")).localizedCaseInsensitiveContains(q) }
     }
     var body: some View {
         ZStack {
@@ -489,7 +556,7 @@ struct ContentView: View {
                     HStack(spacing: 4) {
                         tabButton(0, "house.fill", "Accueil")
                         tabButton(1, "magnifyingglass", "Recherche")
-                        tabButton(2, "heart.fill", "Favoris")
+                        tabButton(2, "music.note.list", "Bibliothèque")
                     }.padding(5).background { Capsule().fill(.ultraThinMaterial).allowsHitTesting(false) }
                         .overlay { Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1).allowsHitTesting(false) }
                 }.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 5)
@@ -499,8 +566,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $expanded) { if let song = store.current { fullPlayer(song) } }
         .sheet(isPresented: $showSettings) { settings }
-        .sheet(item: $audiomackSelection) { item in AudiomackPlayerSheet(item: item) }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .folder], allowsMultipleSelection: true) { result in
             switch result { case .success(let urls): Task { await store.importAudio(urls) }; case .failure(let error): store.playbackError = error.localizedDescription }
         }
         .task { UserDefaults.standard.removeObject(forKey: "listn.youtube.apiKey"); load("") }
@@ -529,7 +595,6 @@ struct ContentView: View {
                     }
                 }
             }
-            audiomackSection(query: "")
             catalogSections
         }
     }
@@ -542,38 +607,7 @@ struct ContentView: View {
                 Button { load(term) } label: { Image(systemName: "arrow.right.circle.fill").font(.title2) }
             }.padding(16).glassEffect(.regular, in: .capsule)
             if !localMatches.isEmpty { Text("Mes fichiers").font(.title2.bold()); songRows(localMatches) }
-            audiomackSection(query: term)
             catalogSections
-        }
-    }
-    private func openAudiomack(_ raw: String, title: String = "Audiomack") {
-        guard let url = AudiomackSelection.embedURL(raw) else {
-            audiomackError = "Colle un lien Audiomack complet vers un morceau, un album ou une playlist."
-            return
-        }
-        audiomackError = nil
-        store.pauseForAudiomack()
-        audiomackSelection = AudiomackSelection(title: title, url: url)
-    }
-    private func audiomackSection(query: String) -> some View {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = AudiomackExample.examples.filter { q.isEmpty || ($0.artist + " " + $0.title).localizedStandardContains(q) }
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("Audiomack · expérimental").font(.title2.bold())
-            Text("Lecteur officiel intégré, sans clé API. Sélection de test, pas une recherche complète du catalogue.").font(.caption).foregroundStyle(.secondary)
-            ForEach(matches) { item in
-                Button { openAudiomack(item.link, title: item.artist + " — " + item.title) } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "waveform").font(.title2).foregroundStyle(pink).frame(width: 40, height: 40)
-                        VStack(alignment: .leading) { Text(item.title).font(.headline); Text(item.artist).font(.caption).foregroundStyle(.secondary) }
-                        Spacer(); Image(systemName: "play.circle.fill").font(.title2)
-                    }.padding(9).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-            }
-            if matches.isEmpty { Text("Aucun résultat dans cette sélection de test. Tu peux ajouter un lien public ci-dessous.").font(.caption).foregroundStyle(.secondary) }
-            TextField("Lien audiomack.com/…", text: $audiomackLink).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().padding(12).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-            Button { openAudiomack(audiomackLink) } label: { Label("Ouvrir le lecteur intégré", systemImage: "play.circle").frame(maxWidth: .infinity).padding(10) }.buttonStyle(.borderedProminent).tint(pink)
-            if let error = audiomackError { Text(error).font(.caption).foregroundStyle(pink) }
         }
     }
     var catalogSections: some View {
@@ -601,9 +635,20 @@ struct ContentView: View {
     var library: some View {
         VStack(alignment: .leading, spacing: 15) {
             Text("Ta bibliothèque.").font(.largeTitle.bold())
-            Button { importing = true } label: { Label("Importer des fichiers audio", systemImage: "square.and.arrow.down").padding(12).frame(maxWidth: .infinity) }.glassEffect(.regular.interactive(), in: .capsule)
+            Button { importing = true } label: { Label("Importer fichiers ou dossiers", systemImage: "square.and.arrow.down").padding(12).frame(maxWidth: .infinity) }.glassEffect(.regular.interactive(), in: .capsule).disabled(store.importingAudio)
+            if store.importingAudio { ProgressView() }
             if !store.importMessage.isEmpty { Text(store.importMessage).font(.caption).foregroundStyle(.secondary) }
-            Text("Mes fichiers").font(.title2.bold()); songRows(store.localSongs)
+            Text("Mes fichiers · \(store.localSongs.count)").font(.title2.bold())
+            if !store.localSongs.isEmpty {
+                Toggle("Classer par artiste et album", isOn: $groupByAlbum).tint(pink)
+                Button { if let first = store.localSongs.first { Task { await store.play(first, queue: store.localSongs) } } } label: { Label("Tout lire", systemImage: "play.fill") }.buttonStyle(.borderedProminent).tint(pink)
+            }
+            if groupByAlbum {
+                let groups = Dictionary(grouping: store.localSongs) { $0.artistName + " · " + ($0.album ?? "Album inconnu") }
+                ForEach(groups.keys.sorted(), id: \.self) { key in
+                    DisclosureGroup(key) { songRows(groups[key] ?? []) }
+                }
+            } else { songRows(store.localSongs) }
             Text("Favoris").font(.title2.bold()); songRows(store.saved)
             if store.favorites.isEmpty { Text("Aucun favori pour l’instant.").foregroundStyle(.secondary) }
         }
@@ -667,7 +712,12 @@ struct ContentView: View {
         ZStack { background; VStack(spacing: 18) {
             Capsule().fill(.white.opacity(0.4)).frame(width: 36, height: 5).padding(.top)
             Text("EN COURS · " + song.source.uppercased()).font(.caption.bold()).tracking(2)
-            GeometryReader { proxy in cover(song, size: min(proxy.size.width, proxy.size.height)).frame(maxWidth: .infinity, maxHeight: .infinity) }
+            GeometryReader { proxy in cover(song, size: min(proxy.size.width, proxy.size.height)).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .gesture(DragGesture(minimumDistance: 45).onEnded { value in
+                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                    Task { if value.translation.width < -45 { await store.next() } else if value.translation.width > 45 { await store.previous() } }
+                })
+            }
             Text(song.title).font(.title.bold()).multilineTextAlignment(.center).lineLimit(2)
             Text(song.artistName).foregroundStyle(.secondary)
             Slider(value: Binding(get: { min(store.elapsed, max(1, store.total)) }, set: { store.seek($0) }), in: 0...max(1, store.total)).tint(pink).disabled(store.total <= 0)
@@ -678,8 +728,24 @@ struct ContentView: View {
                 Button { Task { await store.togglePlayback() } } label: { Image(systemName: store.playing || store.loadingAudio ? "pause.fill" : "play.fill").font(.largeTitle).padding(23) }.glassEffect(.regular.interactive(), in: .circle)
                 Button { Task { await store.next() } } label: { Image(systemName: "forward.end.fill").font(.title2).padding(12) }
                 Button { store.toggleFavorite(song) } label: { Image(systemName: store.favorites.contains(song.id) ? "heart.fill" : "heart").foregroundStyle(pink).font(.title2) }
-            }.buttonStyle(.plain).padding(.bottom, 20)
+            }.buttonStyle(.plain)
+            HStack(spacing: 28) {
+                Button { store.toggleShuffle() } label: { Image(systemName: "shuffle").foregroundStyle(store.shuffleEnabled ? pink : .white) }.accessibilityLabel("Lecture aléatoire")
+                Button { store.cycleRepeat() } label: { Image(systemName: store.repeatMode == 2 ? "repeat.1" : "repeat").foregroundStyle(store.repeatMode == 0 ? .white : pink) }.accessibilityLabel("Répétition")
+                Button { showQueue = true } label: { Image(systemName: "list.bullet").foregroundStyle(.white) }.accessibilityLabel("File d’attente")
+            }.font(.title2).buttonStyle(.plain).padding(.bottom, 12)
         }.padding(24) }
+        .sheet(isPresented: $showQueue) {
+            NavigationStack {
+                List {
+                    ForEach(Array(store.playQueue.enumerated()), id: \.offset) { index, item in
+                        Button { Task { await store.chooseQueueItem(index); showQueue = false } } label: {
+                            HStack { cover(item, size: 44); VStack(alignment: .leading) { Text(item.title).lineLimit(1); Text(item.artistName).font(.caption).foregroundStyle(.secondary) }; Spacer(); if index == store.queueIndex { Image(systemName: "waveform").foregroundStyle(pink) } }
+                        }.buttonStyle(.plain)
+                    }
+                }.navigationTitle("File d’attente").toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { showQueue = false } } }
+            }
+        }
     }
     var settings: some View {
         NavigationStack {
@@ -688,99 +754,6 @@ struct ContentView: View {
                 Section("Sources") { Text("Audius : titres accessibles en lecture native. Aucun compte YouTube requis."); Text("Fichiers audio : import depuis Fichiers et écoute hors connexion.") }
                 Section("Jamendo facultatif") { TextField("Client ID Jamendo", text: $jamendoID).textInputAutocapitalization(.never).autocorrectionDisabled(); Link("Obtenir un identifiant", destination: URL(string: "https://devportal.jamendo.com/")!); Text("Usage personnel selon les conditions de Jamendo.").font(.caption) }
             }.navigationTitle("Réglages").toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { showSettings = false; if tab != 2 { load(tab == 0 ? "" : term) } } } }
-        }
-    }
-}
-
-
-// Public Audiomack links and official embed routes. No API credentials or extracted streams.
-struct AudiomackExample: Identifiable {
-    let artist: String
-    let title: String
-    let link: String
-    var id: String { link }
-    static let examples: [Self] = [
-        .init(artist: "Lagui", title: "Dégun", link: "https://audiomack.com/lagui-6914d93e0c03f/song/degun"),
-        .init(artist: "Lagui", title: "AUX ARMES", link: "https://audiomack.com/lagui-6914d93e0c03f/song/aux-armes"),
-        .init(artist: "Lagui", title: "Bob Marley", link: "https://audiomack.com/lagui-6914d93e0c03f/song/bob-marley"),
-        .init(artist: "Jul", title: "Mise à jour (album)", link: "https://audiomack.com/jul/album/mise-a-jour"),
-        .init(artist: "PNL", title: "Au DD", link: "https://audiomack.com/pnl/song/au-dd"),
-        .init(artist: "PNL", title: "Shenmue", link: "https://audiomack.com/pnl/song/shenmue"),
-        .init(artist: "Werenoi", title: "Téléphérique", link: "https://audiomack.com/werenoi/song/telepherique"),
-        .init(artist: "Werenoi", title: "C63", link: "https://audiomack.com/werenoi/song/c63"),
-        .init(artist: "Le Crime", title: "A.B.T", link: "https://audiomack.com/le-crime/song/abt"),
-        .init(artist: "Le Crime, TK", title: "Love D'une Tana", link: "https://audiomack.com/le-crime/song/love-dune-tana"),
-        .init(artist: "2ZG", title: "PANAME", link: "https://audiomack.com/2zg-1/song/paname"),
-        .init(artist: "2ZG", title: "SAC À MAIN", link: "https://audiomack.com/2zg-1/song/sac-a-main")
-    ]
-}
-struct AudiomackSelection: Identifiable {
-    let id = UUID()
-    let title: String
-    let url: URL
-    static func embedURL(_ raw: String) -> URL? {
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: cleaned), let c = URLComponents(url: url, resolvingAgainstBaseURL: false), c.scheme?.lowercased() == "https", let host = c.host?.lowercased(), ["audiomack.com", "www.audiomack.com"].contains(host), c.user == nil, c.password == nil, c.port == nil else { return nil }
-        let parts = url.path.split(separator: "/").map(String.init)
-        guard parts.count == 3 else { return nil }
-        let type = parts[1]
-        guard ["song", "album", "playlist"].contains(type) else { return nil }
-        let slugOK: (String) -> Bool = { $0.range(of: "^[a-zA-Z0-9_-]+$", options: .regularExpression) != nil }
-        guard slugOK(parts[0]), slugOK(parts[2]) else { return nil }
-        return URL(string: "https://audiomack.com/embed/\(type)/\(parts[0])/\(parts[2])")
-    }
-}
-struct AudiomackPlayerSheet: View {
-    let item: AudiomackSelection
-    @Environment(\.dismiss) private var dismiss
-    @State private var failure: String?
-    @State private var reloadID = UUID()
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(item.title).font(.title2.bold())
-                Text("Appuie sur Lecture dans le lecteur Audiomack. Sa pochette et ses commandes restent celles de la plateforme.").font(.footnote).foregroundStyle(.secondary)
-                AudiomackWebPlayer(url: item.url, failure: $failure).id(reloadID).frame(minHeight: 280, maxHeight: .infinity).clipShape(RoundedRectangle(cornerRadius: 16))
-                if let failure {
-                    Text(failure).font(.footnote).foregroundStyle(.orange)
-                    Button("Réessayer") { self.failure = nil; reloadID = UUID() }.buttonStyle(.bordered)
-                }
-                Text("Test : disponibilité et lecture en arrière-plan non garanties. Fermer ce lecteur peut arrêter la musique.").font(.caption).foregroundStyle(.secondary)
-            }.padding(20).navigationTitle("Audiomack").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Fermer") { dismiss() } } }
-        }
-    }
-}
-struct AudiomackWebPlayer: UIViewRepresentable {
-    let url: URL
-    @Binding var failure: String?
-    func makeCoordinator() -> Coordinator { Coordinator(failure: $failure) }
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = .all
-        let web = WKWebView(frame: .zero, configuration: config)
-        web.navigationDelegate = context.coordinator
-        web.load(URLRequest(url: url))
-        return web
-    }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        uiView.stopLoading()
-        uiView.navigationDelegate = nil
-    }
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        @Binding var failure: String?
-        init(failure: Binding<String?>) { _failure = failure }
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failure = error.localizedDescription }
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failure = error.localizedDescription }
-        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-            if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse, response.statusCode >= 400 { failure = "Audiomack : erreur HTTP \(response.statusCode)." }
-            decisionHandler(.allow)
-        }
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if let scheme = action.request.url?.scheme?.lowercased(), !["https", "http", "about", "blob", "data"].contains(scheme) { decisionHandler(.cancel); return }
-            decisionHandler(.allow)
         }
     }
 }
